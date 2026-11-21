@@ -1,560 +1,611 @@
 # Centralized Attachment Service
-## High-Level System Design Document
-
-**Document type:** Solution Architecture / High-Level Design
-**Version:** 1.0
-**Platform:** .NET 11, Azure Functions, Azure Service Bus, Azure Cosmos DB
-**Architecture style:** Microservices, asynchronous messaging, cloud-agnostic object storage abstraction
 
----
+## High-Level System Design
+
+  -----------------------------------------------------------------------
+  Attribute                           Value
+  ----------------------------------- -----------------------------------
+  Document type                       Solution Architecture / High-Level
+                                      Design
+
+  Version                             1.1
+
+  API runtime                         ASP.NET Core Minimal API, .NET 11
+
+  Background processing               Azure Functions, .NET isolated
+                                      worker
+
+  Messaging                           Azure Service Bus
+
+  Metadata store                      Azure Cosmos DB for NoSQL
+
+  Object storage                      Azure Blob Storage initially; AWS
+                                      S3 through an abstraction
+
+  Observability                       OpenTelemetry
+
+  Architecture                        Multi-tenant, event-driven
+                                      microservice
+  -----------------------------------------------------------------------
 
-# 1. Executive Summary
+------------------------------------------------------------------------
 
-The Centralized Attachment Service is a shared platform service responsible for managing file attachments across multiple microservices.
+## 1. Executive Summary
 
-Currently, individual microservices may implement their own attachment upload, download, storage, validation and scanning mechanisms. This leads to duplicated development, duplicated storage operations, inconsistent security practices and increased operational overhead.
+The Centralized Attachment Service is a shared platform capability for
+managing file attachments across multiple microservices.
 
-The proposed solution introduces a centralized attachment management capability that provides a common mechanism for:
+Instead of each microservice implementing its own upload, download,
+storage, scanning, retention and lifecycle mechanisms, consuming
+services use a common attachment API and store only attachment
+references in their business records.
 
-- Creating and registering attachments.
-- Uploading and downloading files.
-- Malware scanning and file validation.
-- Managing attachment metadata.
-- Archiving an attachments.
-- Deleting an attachments.
-- Publishing attachment lifecycle events.
-- Sharing attachment references between multiple microservices.
+The service manages attachment metadata and lifecycle. File content is
+stored in an object storage provider such as Azure Blob Storage or AWS
+S3.
 
-The service will use a centralized metadata repository and cloud object storage abstraction. Actual files will be transferred directly between the consuming microservice and the configured cloud storage provider using temporary upload and download URLs.
+The default transfer model is direct-to-storage using short-lived,
+object-specific signed URLs. The service also supports optional API-side
+streaming for consumers that cannot access the storage endpoint
+directly.
 
-This avoids transferring file content through the Attachment API and prevents every microservice from implementing its own storage integration.
+### 1.1 Business objectives
 
-## 1.1 Business Objectives
+-   Centralize attachment registration, upload, download, scanning and
+    lifecycle management.
+-   Allow multiple microservices to reference the same attachment
+    without uploading duplicate copies.
+-   Reduce duplicated development, storage integration and operational
+    effort.
+-   Avoid routing large file payloads through the API by default.
+-   Standardize malware scanning, file validation, retention and audit
+    behavior.
+-   Support multiple cloud storage providers without coupling business
+    logic to a provider SDK.
+-   Provide reliable asynchronous processing and lifecycle events.
 
-| Objective | Expected benefit |
-|---|---|
-| Centralized attachment management | Consistent attachment lifecycle across services |
-| Shared attachment references | Avoid duplicate uploads between microservices |
-| Direct cloud storage transfers | Reduce API bandwidth and compute consumption |
-| Centralized scanning | Consistent malware and file validation |
-| Common metadata repository | Avoid duplicated attachment metadata |
-| Event-driven communication | Reduce synchronous dependencies |
-| Cloud provider abstraction | Support Azure Blob Storage and AWS S3 |
-| Centralized retention and archiving | Reduce storage costs |
-| Standardized integration APIs | Reduce development and maintenance costs |
+### 1.2 Architectural principles
 
-## 1.2 Architectural Principles
+1.  **One attachment, multiple consumers:** A single attachment can be
+    referenced by multiple microservices.
+2.  **Tenant isolation:** Every attachment belongs to a tenant.
+3.  **Subject-based grouping:** Attachments are grouped by a business
+    subject, not by a user ID.
+4.  **M2M communication:** Microservices communicate with the service
+    using machine-to-machine identity.
+5.  **Separate control and data planes:** The API manages metadata and
+    permissions; object storage handles file bytes.
+6.  **Direct transfer by default:** Uploads and downloads use
+    short-lived signed URLs unless API streaming is specifically
+    required.
+7.  **Asynchronous processing:** Scanning, archive, restore and physical
+    deletion are background operations.
+8.  **Reliable events:** Metadata changes and outbox records are
+    committed atomically.
+9.  **Idempotent operations:** Retries must not create duplicate
+    attachments or conflicting state transitions.
+10. **Provider independence:** Business operations must not depend on
+    Azure Blob or S3-specific types.
 
-1. **One attachment, multiple consumers:** A single attachment can be referenced by multiple microservices.
-2. **Tenant isolation:** Every attachment belongs to a tenant.
-3. **Subject-based grouping:** Attachments are grouped by a business subject rather than a user account.
-4. **M2M communication:** Microservices communicate with the service using machine-to-machine access.
-5. **No file proxying:** File content does not pass through the Attachment API.
-6. **Provider independence:** Business operations are independent of the underlying storage provider.
-7. **Asynchronous processing:** Scanning, archiving, restoration and deletion are background operations.
-8. **Event-driven integration:** Attachment lifecycle changes are published through messaging.
-9. **Idempotent processing:** Retries must not create duplicate attachment records or cause inconsistent state transitions.
+------------------------------------------------------------------------
 
----
+## 2. Scope
 
-# 2. Scope
+### 2.1 In scope
 
-## 2.1 In Scope
+-   Attachment registration and metadata management.
+-   Upload-session creation and renewal.
+-   Direct upload using SAS or presigned URLs.
+-   Optional API-side upload streaming.
+-   Upload completion and integrity verification.
+-   Malware scanning and file validation.
+-   Read-only download URL generation.
+-   Optional API-side download streaming.
+-   Attachment archiving, restoration, deletion and expiration.
+-   Attachment lifecycle events.
+-   Tenant and subject-based organization.
+-   Cross-microservice attachment references.
+-   OpenTelemetry distributed tracing, metrics and structured logging.
 
-The Attachment Service will provide:
+### 2.2 Out of scope
 
-- Attachment registration and metadata management.
-- Temporary upload URL generation.
-- Direct file upload into quarantine storage.
-- Upload completion and integrity verification.
-- File scanning and validation.
-- Download URL generation.
-- Attachment lifecycle management.
-- Cloud storage tier management.
-- Attachment deletion and expiration.
-- Event publication for attachment operations.
-- Tenant and subject-based attachment organization.
-- Cross-microservice attachment references.
-- OpenTelemetry-based observability.
-- Reliable asynchronous processing.
+  -----------------------------------------------------------------------
+  Capability                          Responsibility
+  ----------------------------------- -----------------------------------
+  User authentication                 Centralized Identity Provider
 
-## 2.2 Out of Scope
+  M2M authentication                  Centralized Identity Provider
 
-The following responsibilities belong to other platform components.
+  Initial authentication and          API Gateway
+  authorization
 
-| Capability | Responsibility |
-|---|---|
-| User authentication | Centralized Identity Provider |
-| M2M authentication | Centralized Identity Provider |
-| Initial authorization | API Gateway |
-| Additional authorization | IDP Policy Check API |
-| User management | Identity Service |
-| Business ownership of attachments | Consuming microservices |
-| Business-specific retention policies | Consuming microservices / platform policy configuration |
-| Actual file storage | Configured cloud object storage provider |
+  Additional subject-level            IDP Policy Check API, when required
+  authorization
 
-### Authorization integration
+  User management                     Identity Service
 
-The Attachment Service will rely on the centralized API Gateway for authentication and authorization.
+  Business ownership of an attachment Consuming microservice
 
-When additional subject-level policy validation is required, the service can integrate with the IDP Policy Check API using the authenticated M2M token subject and relevant business subject.
+  Business-specific retention policy  Platform/business policy
+  definition                          configuration
 
-The service will not implement its own authentication or authorization server.
+  Physical file storage               Configured object storage provider
+  -----------------------------------------------------------------------
 
-However, the service must only trust verified identity context from the gateway or validated token claims. Values such as `tenantId`, `subjectId` and `sourceService` must not be accepted as trusted identity information merely because a caller supplied them in the request body.
+The Attachment Service does not implement its own authentication server.
+It must rely on verified identity context from the API Gateway or
+validate the forwarded token according to the platform's trust model. It
+must not trust `tenantId`, `subjectId` or `sourceService` solely because
+a caller supplied those values in a request body.
 
----
+The calling M2M client identity should be used to derive or validate
+`sourceService`. Subject-level policy checks can use the authenticated
+client/token subject and requested business subject.
 
-# 3. Core Domain Concepts
+------------------------------------------------------------------------
 
-## 3.1 Tenant
+## 3. Core Domain Concepts
 
-A tenant represents the customer or organizational boundary to which an attachment belongs.
+### 3.1 Tenant
 
-Every attachment must contain a `tenantId`.
+A tenant is the customer or organizational boundary to which an
+attachment belongs. Every attachment must have a `tenantId`. Attachments
+must never be accessible across tenants.
 
-An attachment cannot be accessed across different tenants.
+### 3.2 Subject
 
-## 3.2 Subject
+A subject is the business entity with which an attachment is associated.
+Examples include:
 
-A subject represents the business entity with which an attachment is associated.
+-   Employee
+-   Invoice
+-   Customer
+-   Case
+-   Purchase order
+-   Application
+-   Contract
 
-Examples:
+A subject is not necessarily a user. Multiple attachments can be grouped
+under the same subject.
 
-- Employee
-- Invoice
-- Customer
-- Case
-- Purchase Order
-- Application
-- Contract
+For tenant-level attachments that do not belong to a specific business
+entity, use a documented reserved subject identifier such as
+`__tenant__`.
 
-A subject is not necessarily a user.
+### 3.3 Source service
 
-For example, multiple documents belonging to an employee can be grouped under the same employee subject.
+`sourceService` identifies the microservice that initially registered
+the attachment. Examples include `employee-service`, `invoice-service`
+and `document-service`.
 
-## 3.3 Source
+Derive this value from trusted M2M client identity or a controlled
+client-to-service mapping. Do not treat a caller-provided string as
+trusted identity.
 
-Source identifies the microservice that initially registered or created the attachment.
+### 3.4 Attachment reference
 
-Examples:
+The `attachmentId` is the stable identifier returned when an attachment
+is registered. Consuming microservices persist this reference in their
+own business records. The actual file and its metadata remain managed by
+the Attachment Service.
 
-- `employee-service`
-- `invoice-service`
-- `document-service`
-- `course-library-api`
+An attachment can be shared by multiple authorized services. Sharing a
+reference does not bypass tenant, subject or policy checks.
 
-The source should be captured internally from the authenticated M2M client identity, rather than trusted from a user-supplied request field.
+### 3.5 Upload session
 
-## 3.4 Attachment Reference
+An upload session represents one temporary opportunity to upload content
+for an attachment. It has its own identifier, object key, expiration and
+status.
 
-An attachment reference is the unique identifier returned when an attachment is registered.
+An attachment can have multiple upload sessions over time, but only one
+session is active at a time. Each new session receives a new, unique
+object key. A signed URL is a temporary bearer credential; it is not the
+attachment itself and must never be stored as permanent attachment
+metadata.
 
-Other microservices can persist this reference in their own business records without storing the actual file.
+------------------------------------------------------------------------
 
-For example:
+## 4. High-Level Architecture
 
-An Invoice Service can store an `attachmentId` against an invoice. A Document Service can subsequently access the same attachment using the reference, subject to authorization.
+The service has two logical planes:
 
-The actual file and its metadata remain managed by the Centralized Attachment Service.
+-   **Control plane:** Attachment API, metadata, upload sessions,
+    lifecycle state, signed URL generation and event publication.
+-   **Data plane:** Direct file transfer between the consuming service
+    and object storage. API-side streaming is an optional alternative.
 
----
+### 4.1 Main components
 
-# 4. High-Level System Architecture
+  -----------------------------------------------------------------------
+  Component               Technology              Responsibility
+  ----------------------- ----------------------- -----------------------
+  Attachment API          ASP.NET Core Minimal    Metadata, upload
+                          API                     sessions, signed URL
+                                                  generation and
+                                                  lifecycle APIs
 
-## 4.1 Logical Architecture
+  Metadata repository     Azure Cosmos DB for     Attachment,
+                          NoSQL                   upload-session,
+                                                  operation and outbox
+                                                  documents
 
-```mermaid
-flowchart TB
-    subgraph MS["Consuming Microservices"]
-        A["Employee Service"]
-        B["Invoice Service"]
-        C["Document Service"]
-        D["Other Microservices"]
-    end
+  Messaging               Azure Service Bus       Commands and
+                                                  integration events
 
-    G["API Gateway / M2M Authentication"]
-    API["Attachment Service API<br/>.NET 11 Minimal API"]
+  Background processing   Azure Functions         Scanning, archive,
+                          isolated worker         restore, delete and
+                                                  reconciliation
 
-    subgraph PLATFORM["Centralized Attachment Platform"]
-        API
-        DB[("Azure Cosmos DB")]
-        OUT["Transactional Outbox"]
-        SB["Azure Service Bus"]
-        FN["Azure Functions<br/>Background Processing"]
-        SCAN["Malware Scanning Engine"]
-        OTEL["OpenTelemetry"]
-    end
+  Object storage          Azure Blob Storage /    Actual file content
+                          AWS S3
 
-    subgraph STORAGE["Object Storage Providers"]
-        AZ["Azure Blob Storage"]
-        AWS["AWS S3"]
-    end
+  Malware scanner         Pluggable scanning      Malware and content
+                          engine                  validation
 
-    A --> G
-    B --> G
-    C --> G
-    D --> G
-    G --> API
+  Observability           OpenTelemetry           Distributed traces,
+                                                  metrics and logs
 
-    API <--> DB
-    DB --> OUT
-    OUT --> SB
-    SB --> FN
-    FN --> SCAN
-    FN --> AZ
-    FN --> AWS
+  API Gateway             Existing platform       M2M authentication and
+                          component               initial authorization
 
-    API --> AZ
-    API --> AWS
+  IDP Policy API          Existing platform       Additional
+                          component               subject-level policy
+                                                  checks
+  -----------------------------------------------------------------------
 
-    API --> OTEL
-    FN --> OTEL
-```
+### 4.2 Provider selection
 
-The storage providers are alternatives selected through configuration or tenant storage policy. An individual attachment is assigned to one provider and storage location when created.
+Azure Blob Storage is the initial implementation target. AWS S3 can be
+added through another provider implementation.
 
-## 4.2 Main Components
+A tenant or platform storage policy can select the provider for new
+attachments. The selected provider and storage location must be
+persisted with the attachment so that future operations continue to use
+the correct provider even if the default configuration changes.
 
-| Component | Technology | Responsibility |
-|---|---|---|
-| Attachment API | ASP.NET Core Minimal API | Attachment metadata and lifecycle APIs |
-| Metadata repository | Azure Cosmos DB | Attachment metadata, states and outbox records |
-| Messaging | Azure Service Bus | Commands and integration events |
-| Background processing | Azure Functions | Scanning, archiving, restoring and deletion |
-| Object storage | Azure Blob Storage / AWS S3 | Actual attachment content |
-| Malware scanner | Pluggable scanning engine | Detect malicious or unsupported content |
-| Observability | OpenTelemetry | Distributed tracing, metrics and logs |
-| API Gateway | Existing platform component | M2M authentication and authorization |
-| IDP Policy API | Existing platform component | Additional subject-level policy checks |
+------------------------------------------------------------------------
 
-## 4.3 Control Plane and Data Plane
+## 5. Attachment and Upload-Session Lifecycles
 
-The architecture separates file management from file transfer.
+Attachment lifecycle and upload-session lifecycle are separate state
+machines. A signed URL can expire while the attachment remains valid and
+awaiting upload.
 
-**Control plane**
+### 5.1 Attachment lifecycle status
 
-The Attachment API manages metadata, storage permissions, lifecycle state and events.
+  -----------------------------------------------------------------------
+  Status                              Meaning
+  ----------------------------------- -----------------------------------
+  `AwaitingUpload`                    Metadata exists and content has not
+                                      been accepted
 
-**Data plane**
+  `UploadedPendingScan`               Upload is confirmed and awaiting
+                                      scanning
 
-The consuming microservice transfers the actual file directly to or from object storage.
+  `Scanning`                          Malware/content scanning is in
+                                      progress
 
-This separation is the primary mechanism for reducing infrastructure overhead.
+  `Available`                         Scan passed and file can be
+                                      downloaded
 
----
+  `Rejected`                          Malicious or prohibited content
+                                      detected
 
-# 5. Attachment Lifecycle
+  `ScanFailed`                        Scanning could not complete
 
-## 5.1 Lifecycle States
+  `Archiving`                         Storage-tier transition is in
+                                      progress
 
-Attachment lifecycle and storage tier should be maintained separately.
+  `Archived`                          Content is in an offline archive
+                                      tier
 
-### Lifecycle status
+  `Restoring`                         Archived content is being restored
 
-| Status | Description |
-|---|---|
-| AwaitingUpload | Metadata created and upload URL issued |
-| UploadedPendingScan | File uploaded and awaiting scanning |
-| Scanning | Malware scanning is in progress |
-| Available | File successfully scanned and available |
-| Rejected | Malicious or prohibited file detected |
-| ScanFailed | Scanning could not be completed |
-| Deleting | Physical deletion is in progress |
-| Deleted | Attachment deleted |
-| Expired | Upload session expired without completion |
+  `Deleting`                          Physical deletion is in progress
 
-### Storage tier
+  `Deleted`                           Content has been deleted
 
-| Tier | Description |
-|---|---|
-| Hot | Frequently accessed data |
-| Cool | Infrequently accessed online data |
-| Archive | Offline storage requiring restoration |
+  `Expired`                           Attachment upload window expired
+                                      without a completed upload
+  -----------------------------------------------------------------------
 
-The storage tier must not be used as the attachment lifecycle status.
+### 5.2 Upload-session status
 
-## 5.2 Lifecycle State Diagram
+  Status         Meaning
+  -------------- ---------------------------------------
+  `Pending`      Session can accept an upload
+  `Completed`    Upload has been verified and accepted
+  `Expired`      Session expiration time passed
+  `Superseded`   A newer session replaced this session
+  `Aborted`      Session was explicitly abandoned
 
-```mermaid
-stateDiagram-v2
-    [*] --> AwaitingUpload
-    AwaitingUpload --> UploadedPendingScan: Upload completed
-    AwaitingUpload --> Expired: Upload expired
+The attachment status must not be changed to `Expired` merely because a
+signed URL expired. The attachment upload window and the individual
+signed URL lifetime are separate policy values.
 
-    UploadedPendingScan --> Scanning: Scan requested
+### 5.3 Lifecycle rules
 
-    Scanning --> Available: Scan clean
-    Scanning --> Rejected: Malware detected
-    Scanning --> ScanFailed: Scan error
+-   Only clean, available attachments can be downloaded.
+-   A failed or unknown scan result must fail closed; the file remains
+    unavailable.
+-   Cool-tier content remains online, subject to provider behavior.
+-   Archive-tier content requires restoration before download.
+-   An attachment with an active or completed upload must not be
+    overwritten through a new upload session.
+-   Content replacement should create a new attachment or an explicitly
+    versioned attachment revision, not silently replace an immutable
+    object.
 
-    ScanFailed --> Scanning: Retry scan
+------------------------------------------------------------------------
 
-    Available --> Archiving: Archive requested
-    Archiving --> Archived: Tier changed
-    Archived --> Restoring: Restore requested
-    Restoring --> Available: Restoration completed
+## 6. Functional Requirements
 
-    Available --> Deleting: Delete requested
-    Archived --> Deleting: Delete requested
-    Rejected --> Deleting: Delete requested
-    Deleting --> Deleted: Object deleted
-```
+### FR-01: Create attachment
 
-The storage-tier state should also be maintained independently to represent transitions such as Hot to Cool or Archive to Hot.
+The service must register attachment metadata, generate a stable
+attachment ID, create an upload session and return a temporary upload
+URL. It must not store file bytes in Cosmos DB or proxy the file during
+this operation.
 
----
+### FR-02: Direct upload
 
-# 6. Functional Requirements
+The consuming service uploads directly to object storage using the
+returned URL. The object must be written to quarantine storage. The URL
+must be restricted to one object and the minimum required operation, use
+HTTPS and have a short expiry.
 
-## FR-01: Attachment Creation
+### FR-03: API-side streaming upload
 
-The service must allow a consuming microservice to register a new attachment.
+The service may provide an API streaming endpoint for consumers that
+cannot reach the storage endpoint or have a justified need for
+API-mediated transfer.
 
-The create operation must:
+The API must stream the request body to object storage without buffering
+the entire file in memory. After storage confirms the upload, the API
+verifies object properties and initiates scanning.
 
-- Validate tenant and subject information.
-- Generate a unique attachment identifier.
-- Generate an internal object storage key.
-- Store attachment metadata in Cosmos DB.
-- Identify the calling microservice.
-- Generate a temporary upload URL.
-- Return the upload URL and its expiration time.
+Direct-to-storage remains the default because API streaming consumes API
+network bandwidth, compute and connection capacity.
 
-**Important:** The create operation must not upload file content or store the actual file.
+### FR-04: Upload completion
 
-## FR-02: Direct File Upload
+For direct uploads, the consumer calls the completion endpoint. The
+service inspects the object directly and verifies:
 
-The consuming microservice must upload the file directly to the configured storage provider.
+-   Object existence.
+-   Actual content length.
+-   Expected checksum, when supplied.
+-   Upload-session identity and object key.
+-   Object version or ETag where supported.
 
-The upload URL must:
+The service then changes the attachment state to `UploadedPendingScan`
+and creates a scan command through the outbox.
 
-- Be specific to a single object.
-- Have a short validity period.
-- Grant only the required upload permissions.
-- Use HTTPS.
-- Prevent access to unrelated objects.
-- Avoid exposing container or bucket-wide permissions.
+For API-side streaming, the service can perform the completion
+transition internally after the storage upload succeeds. A separate
+completion request is not required for that mode.
 
-New uploads must initially be placed in quarantine storage.
+### FR-05: Upload-session renewal
 
-## FR-03: Upload Completion
+The service must allow the consumer to renew or replace an expired
+upload session while the attachment remains eligible for upload.
 
-After uploading the file, the consuming microservice must call the completion endpoint.
+The renewal operation must first inspect the current session and storage
+object. It must not blindly issue a new URL if the original upload may
+already have succeeded.
 
-The service must:
+Expected behavior:
 
-- Verify that the object exists.
-- Verify its actual size.
-- Validate its expected checksum when supplied.
-- Capture the storage object version or ETag.
-- Update attachment state.
-- Publish a scan request.
+  -----------------------------------------------------------------------
+  Situation                           Required behavior
+  ----------------------------------- -----------------------------------
+  No object exists and session is     Create a new session and new object
+  pending/expired                     key; return a new URL
 
-The actual storage properties must be retrieved from the storage provider. Client-supplied file information must not be treated as proof that an upload completed successfully.
+  Object exists and matches expected  Finalize the upload and queue
+  upload                              scanning; do not create another
+                                      session
 
-## FR-04: File Scanning
+  Multipart upload is incomplete      Resume if supported by the selected
+                                      provider and implementation;
+                                      otherwise abort/clean up and create
+                                      a new session
 
-The service must support asynchronous file scanning.
+  Upload is already completed or      Do not issue another upload URL;
+  scanning has started                return current state or
+                                      `409 Conflict`
 
-Scanning must validate:
+  Attachment is available, rejected,  Reject renewal; require a new
+  deleting, deleted or expired by     attachment or an explicitly
+  policy                              supported revision workflow
+  -----------------------------------------------------------------------
 
-- Actual file type.
-- File signature / magic bytes.
-- Configured file size limits.
-- Malware and suspicious content.
-- Supported content types.
-- Archive and decompression risks.
+A new session must use a new object key. This prevents an old
+still-valid URL from overwriting the new session's object. The previous
+session becomes `Superseded`. Old objects and incomplete multipart
+uploads must be cleaned up asynchronously.
 
-A file must not become downloadable until scanning has successfully completed.
+### FR-06: Metadata retrieval
 
-Possible scan results:
+The service must return attachment metadata, lifecycle state, scan
+result and storage tier without exposing credentials or sensitive
+internal storage paths.
 
-- Clean
-- Malicious
-- Failed
-- Unsupported
-- Exceeded configured scan limits
+### FR-07: Read-only download URL
 
-The default behavior must be fail-closed. A file with an unknown or unsuccessful scan result must remain unavailable for download.
+The default download API must return a JSON response containing a
+short-lived, read-only URL. It must not return the file bytes and should
+not redirect by default.
 
-## FR-05: Attachment Metadata Retrieval
+The generated URL must allow only the `GET` operation on the specific
+object. It must not permit upload, overwrite, delete, list or access to
+other objects.
 
-A microservice must be able to retrieve attachment metadata using its attachment reference.
+The URL is generated only when the attachment is available and online.
+The service must not persist the signed URL in Cosmos DB or write it to
+logs, traces or events.
 
-Metadata may include:
+Issuing a URL is not proof that the file was actually downloaded. Record
+`DownloadUrlIssued` separately from any provider-level successful
+object-read audit event.
 
-- Attachment ID.
-- Tenant ID.
-- Subject ID.
-- Original file name.
-- Content type.
-- File size.
-- Source service.
-- Creation date.
-- Current lifecycle status.
-- Scan result.
-- Storage tier.
-- Retention information.
+### FR-08: API-side streaming download
 
-## FR-06: File Download
+An optional endpoint may stream the file through the Attachment API for
+consumers that cannot access object storage directly. It must stream
+from the provider to the HTTP response without buffering the entire
+object in memory.
 
-The service must generate a temporary download URL when the attachment is available.
+This is an exception path, not the default. It increases API bandwidth
+and resource consumption.
 
-The consuming microservice will download the file directly from object storage.
+### FR-09: File scanning
 
-Download must be denied when:
+The service must validate file signatures, actual content type,
+configured file size, allowed formats, malware and archive/decompression
+risks.
 
-- The attachment does not exist.
-- The attachment belongs to another tenant.
-- The attachment has been deleted.
-- The file is rejected or awaiting scanning.
-- The attachment is archived and has not been restored.
+Only a successful clean scan allows promotion to clean storage and
+transition to `Available`. Malware or prohibited content must remain
+quarantined or be deleted according to policy. A scanner outage or
+indeterminate result must not make the file downloadable.
 
-## FR-07: Attachment Archiving
+### FR-10: Archive and restore
 
-The service must support changing storage tiers.
+The service must support asynchronous transitions to Cool or Archive
+tiers and restoration from Archive. Storage tier and attachment
+lifecycle status must be represented separately.
 
-Examples:
+### FR-11: Delete and expire
 
-- Hot → Cool
-- Hot → Archive
-- Cool → Archive
+Deletion is a logical state transition followed by asynchronous physical
+deletion. Retain a tombstone for the configured audit period. Incomplete
+upload sessions and abandoned objects must be expired and cleaned up.
 
-The operation must execute asynchronously.
+### FR-12: Lifecycle events
 
-## FR-08: Attachment Restoration
+The service publishes events for relevant lifecycle transitions,
+including:
 
-When an archived attachment is requested, the service must support restoration to an online storage tier.
+-   `AttachmentCreated`
+-   `AttachmentUploadSessionCreated`
+-   `AttachmentUploadSessionRenewed`
+-   `AttachmentUploadCompleted`
+-   `AttachmentScanStarted`
+-   `AttachmentAvailable`
+-   `AttachmentRejected`
+-   `AttachmentScanFailed`
+-   `AttachmentDownloadUrlIssued`
+-   `AttachmentArchived`
+-   `AttachmentRestoreRequested`
+-   `AttachmentRestored`
+-   `AttachmentDeleteRequested`
+-   `AttachmentDeleted`
+-   `AttachmentUploadExpired`
 
-Restoration must update the lifecycle state and publish an event when the file becomes available again.
+Events must not contain file bytes, signed URLs, access tokens or
+unnecessary personal information.
 
-## FR-09: Attachment Deletion
+------------------------------------------------------------------------
 
-The service must support logical deletion and asynchronous physical removal.
+## 7. Non-Functional Requirements
 
-The metadata record should initially move to `Deleting`, and the object should be removed through a background process.
+### 7.1 Scalability
 
-A deletion tombstone should be retained according to the configured audit and retention policy.
+-   API instances must be stateless and horizontally scalable.
+-   Background workers must scale independently from the API.
+-   File transfer capacity must be provided primarily by object storage.
+-   Cosmos DB throughput must be based on measured request and query
+    patterns.
+-   Service Bus must absorb temporary background-processing spikes.
 
-## FR-10: Attachment Events
+### 7.2 Availability
 
-The service must publish events for relevant lifecycle operations.
+Initial target: 99.9% monthly availability for the
+metadata/control-plane API, subject to the selected hosting and
+dependency configuration.
 
-Examples:
+### 7.3 Reliability
 
-- AttachmentCreated
-- AttachmentUploadCompleted
-- AttachmentScanCompleted
-- AttachmentAvailable
-- AttachmentRejected
-- AttachmentDownloadUrlIssued
-- AttachmentArchived
-- AttachmentRestoreRequested
-- AttachmentRestored
-- AttachmentDeleteRequested
-- AttachmentDeleted
-- AttachmentUploadExpired
+-   Use a transactional outbox for database-to-message publication.
+-   Assume at-least-once message delivery.
+-   Make handlers idempotent.
+-   Use bounded retries with exponential backoff and jitter.
+-   Use dead-letter queues for poison messages.
+-   Reconcile incomplete uploads and inconsistent storage state.
+-   Use ETags or equivalent conditional writes for concurrent metadata
+    updates.
 
-These events will be published through Azure Service Bus.
+### 7.4 Data integrity
 
----
+Use SHA-256 for content integrity where practical. Verify the uploaded
+object using provider-side properties and, where necessary, a trusted
+checksum calculation. Do not treat client-supplied file size or checksum
+as proof of successful storage.
 
-# 7. Non-Functional Requirements
+### 7.5 Security
 
-## 7.1 Scalability
+-   Use managed/workload identities for service-to-service dependency
+    access.
+-   Use short-lived, object-specific signed URLs.
+-   Never persist signed URL credentials.
+-   Keep new uploads in quarantine until clean.
+-   Apply least-privilege permissions.
+-   Enforce tenant and subject boundaries.
+-   Avoid logging authorization headers, tokens, signed URLs and file
+    content.
 
-The service must support horizontal scaling.
+### 7.6 Maintainability
 
-- API instances should remain stateless.
-- Background workers should scale independently.
-- Storage throughput should not depend on API instance capacity.
-- Cosmos DB should support partition-based horizontal scaling.
-- Service Bus should absorb temporary processing spikes.
+Business/application logic must depend on a storage abstraction, not
+provider SDK types. Provider-specific behavior such as multipart upload,
+tier changes, restoration and object versioning must be encapsulated
+behind provider implementations.
 
-## 7.2 Availability
+### 7.7 Observability
 
-Proposed initial service availability objective: 99.9% monthly for the Attachment API, subject to hosting, storage and database deployment configuration.
+Use W3C Trace Context and OpenTelemetry across HTTP, Cosmos DB, Service
+Bus, Azure Functions, storage and scanning operations.
 
-Background operations must recover from temporary dependency failures without losing committed requests.
+------------------------------------------------------------------------
 
-## 7.3 Reliability
+## 8. API Specification
 
-- Use the transactional outbox pattern.
-- Implement idempotent message handlers.
-- Configure retries and dead-letter handling.
-- Avoid distributed database/message-broker transactions.
-- Use conditional updates for concurrent metadata changes.
-- Reconcile incomplete uploads and abandoned operations.
-
-## 7.4 Data Integrity
-
-The service must maintain file integrity using checksums where supported.
-
-SHA-256 is recommended for content integrity verification.
-
-Each upload session must reference a single immutable object key. Once upload completion has been accepted, the original object must not be silently overwritten.
-
-## 7.5 Security
-
-- Use managed identities or equivalent workload identities.
-- Never persist SAS or presigned URL credentials in Cosmos DB.
-- Never log storage URLs containing access tokens.
-- Keep uploaded files isolated in quarantine.
-- Use least-privilege storage permissions.
-- Enforce HTTPS and configured network restrictions.
-- Avoid placing personal information in telemetry.
-
-## 7.6 Maintainability
-
-The business layer must not depend directly on Azure Blob Storage or AWS S3 SDKs.
-
-A provider abstraction must isolate storage-specific implementations.
-
-## 7.7 Observability
-
-All API requests, database operations, message publishing and background processing must support distributed tracing using W3C Trace Context.
-
----
-
-# 8. API Specification
-
-## 8.1 API Conventions
+### 8.1 Conventions
 
 Base URL:
 
-`https://attachment.example.com/v1`
+``` text
+https://attachment.example.com/v1
+```
 
-Recommended resource pattern:
+Resource pattern:
 
-`/{tenantId}/subjects/{subjectId}/attachments`
+``` text
+/{tenantId}/subjects/{subjectId}/attachments
+```
 
-Including the subject ID in the resource path makes attachment lookup align with the proposed hierarchical Cosmos partition key and avoids unnecessary cross-partition attachment searches.
+The subject is included in the path to align resource addressing with
+the hierarchical Cosmos partition key and avoid unnecessary
+cross-partition lookups.
 
-For tenant-level attachments that do not belong to a specific business subject, use a reserved subject identifier such as `__tenant__`.
+Use JSON request/response bodies, UTC ISO-8601 timestamps, standard HTTP
+status codes and RFC 9457 Problem Details for errors.
 
-All APIs should use:
+Use `Idempotency-Key` for operations that create resources or initiate
+state changes. Use ETags/conditional updates for concurrent state
+changes where appropriate.
 
-- JSON request and response bodies.
-- UTC timestamps in ISO 8601 format.
-- Standard HTTP status codes.
-- RFC 9457 Problem Details for errors.
-- Idempotency keys for operations that create or initiate state changes.
-- ETags for conditional metadata updates where appropriate.
+### 8.2 Create attachment
 
-## 8.2 Create Attachment
+``` http
+POST /v1/{tenantId}/subjects/{subjectId}/attachments
+```
 
-**Endpoint**
+Request:
 
-`POST /v1/{tenantId}/subjects/{subjectId}/attachments`
-
-**Purpose**
-
-Register a new attachment and return a temporary upload URL.
-
-**Request**
-
-```json
+``` json
 {
   "fileName": "employee-document.pdf",
   "contentType": "application/pdf",
@@ -568,57 +619,109 @@ Register a new attachment and return a temporary upload URL.
 }
 ```
 
-`sourceService` and the authenticated actor identity must be captured from trusted identity context, not accepted as trusted request values.
+The source service and authenticated actor must be derived from trusted
+identity context.
 
-**Response: 201 Created**
+Response: `201 Created`
 
-```json
+``` json
 {
   "attachmentId": "ATTACHMENT-10001",
   "tenantId": "TENANT-0001",
   "subjectId": "EMPLOYEE-10001",
   "status": "AwaitingUpload",
   "fileName": "employee-document.pdf",
-  "upload": {
+  "uploadSession": {
+    "uploadSessionId": "UPLOAD-10001",
+    "status": "Pending",
     "method": "PUT",
-    "url": "https://storage-provider/temporary-signed-url",
+    "url": "https://storage-provider/temporary-upload-url",
     "expiresAt": "2026-11-21T14:30:00Z",
-    "maxBytes": 104857600,
-    "completionRequired": true
+    "maxBytes": 104857600
   }
 }
 ```
 
-The example `maxBytes` represents a configurable upload policy, not a guarantee that every storage provider enforces this limit through its signed URL.
+The maximum size shown is an example policy value. Enforce the limit
+using provider-supported upload constraints where possible and verify
+the actual object size after upload.
 
-Actual size must be checked after upload.
+### 8.3 Renew or replace upload session
 
-**Implementation notes**
+Use **PUT** because the caller is setting/replacing the current
+upload-session resource for an existing attachment. Repeating the
+request should be safe when the same idempotency key is used.
 
-1. Generate the attachment ID.
-2. Generate an opaque storage object key.
-3. Create metadata in Cosmos DB.
-4. Create an outbox event.
-5. Generate the provider-specific upload authorization.
-6. Return the upload instructions.
+``` http
+PUT /v1/{tenantId}/subjects/{subjectId}/attachments/{attachmentId}/upload-session
+Idempotency-Key: <unique-request-key>
+```
 
-The upload URL must not be stored in Cosmos DB.
+Request:
 
-## 8.3 Complete Upload
-
-**Endpoint**
-
-`POST /v1/{tenantId}/subjects/{subjectId}/attachments/{attachmentId}/complete`
-
-**Purpose**
-
-Confirm that the upload has been completed and request scanning.
-
-**Request**
-
-```json
+``` json
 {
-  "uploadSessionId": "UPLOAD-10001",
+  "expectedSessionId": "UPLOAD-10001"
+}
+```
+
+The service must:
+
+1.  Read attachment and current session state.
+2.  Verify that the attachment is still eligible for upload.
+3.  Inspect storage for the current session's object.
+4.  If a complete matching object exists, finalize it and queue scanning
+    instead of issuing a new URL.
+5.  If no complete object exists, supersede the old session and create a
+    new session with a new object key.
+6.  Return a new short-lived upload URL.
+
+Response when a new session is issued: `200 OK`
+
+``` json
+{
+  "attachmentId": "ATTACHMENT-10001",
+  "status": "AwaitingUpload",
+  "uploadSession": {
+    "uploadSessionId": "UPLOAD-10002",
+    "status": "Pending",
+    "method": "PUT",
+    "url": "https://storage-provider/new-temporary-upload-url",
+    "expiresAt": "2026-11-21T15:00:00Z"
+  }
+}
+```
+
+If the object was already uploaded successfully, return the current
+attachment state instead:
+
+``` json
+{
+  "attachmentId": "ATTACHMENT-10001",
+  "status": "UploadedPendingScan",
+  "message": "The existing upload was verified and scanning has been queued."
+}
+```
+
+If upload has already completed or scanning is in progress, do not
+generate a new upload URL. Return `409 Conflict` when the requested
+operation cannot be applied.
+
+Use a stable idempotency result for retries. If the client loses the
+renewal response, retrying with the same key must not create a chain of
+new sessions.
+
+### 8.4 Complete direct upload
+
+``` http
+POST /v1/{tenantId}/subjects/{subjectId}/attachments/{attachmentId}/complete
+```
+
+Request:
+
+``` json
+{
+  "uploadSessionId": "UPLOAD-10002",
   "checksum": {
     "algorithm": "SHA256",
     "value": "uploaded-file-checksum"
@@ -626,29 +729,28 @@ Confirm that the upload has been completed and request scanning.
 }
 ```
 
-**Response: 202 Accepted**
+Response: `202 Accepted`
 
-```json
+``` json
 {
   "attachmentId": "ATTACHMENT-10001",
   "status": "UploadedPendingScan",
-  "message": "Upload completed. File scanning has been queued."
+  "message": "Upload verified. File scanning has been queued."
 }
 ```
 
-The service must inspect the object directly before marking the upload complete.
+Repeated completion requests must be idempotent. The service must
+inspect storage and must not rely solely on the request body.
 
-Repeated completion requests must not create duplicate scanning operations.
+### 8.5 Get attachment metadata
 
-## 8.4 Get Attachment Metadata
+``` http
+GET /v1/{tenantId}/subjects/{subjectId}/attachments/{attachmentId}
+```
 
-**Endpoint**
+Response: `200 OK`
 
-`GET /v1/{tenantId}/subjects/{subjectId}/attachments/{attachmentId}`
-
-**Response: 200 OK**
-
-```json
+``` json
 {
   "attachmentId": "ATTACHMENT-10001",
   "tenantId": "TENANT-0001",
@@ -664,54 +766,85 @@ Repeated completion requests must not create duplicate scanning operations.
 }
 ```
 
-The API must not expose internal storage credentials or sensitive object storage paths.
+Do not expose credentials or sensitive internal storage paths.
 
-## 8.5 Download Attachment
+### 8.6 Get read-only download URL
 
-**Endpoint**
-
-`GET /v1/{tenantId}/subjects/{subjectId}/attachments/{attachmentId}/file`
-
-**Purpose**
-
-Provide temporary download access.
-
-**Recommended response: 302 Found**
-
-The API returns a temporary redirect to the provider-generated download URL.
-
-Required response headers:
-
-```http
-Location: https://storage-provider/temporary-download-url
-Cache-Control: no-store
-Pragma: no-cache
+``` http
+GET /v1/{tenantId}/subjects/{subjectId}/attachments/{attachmentId}/file
 ```
 
-The API must not stream the file through the application.
+This endpoint returns a JSON response containing a short-lived,
+**GET-only** URL. It does not return the file bytes and does not
+redirect by default.
 
-For consumers that prefer an explicit response containing the URL, a separate download-link operation can be introduced. The signed URL must be protected and must not appear in logs or traces.
+Response: `200 OK`
 
-**Conditions**
+``` json
+{
+  "attachmentId": "ATTACHMENT-10001",
+  "fileName": "employee-document.pdf",
+  "contentType": "application/pdf",
+  "sizeBytes": 204800,
+  "download": {
+    "method": "GET",
+    "url": "https://storage-provider/temporary-read-only-url",
+    "expiresAt": "2026-11-21T15:05:00Z"
+  }
+}
+```
 
-- Only clean and available files are downloadable.
-- Cool-tier files remain downloadable.
-- Archived files require restoration first.
-- Download authorization must be restricted to the requested object.
+The signed URL must grant only read access to the specific object. It
+must not grant upload, overwrite, delete, list or access to other
+objects.
 
-## 8.6 Scan Attachment
+Recommended initial URL validity: 2--5 minutes, configurable by policy.
+The URL is a bearer credential and must not be logged, persisted or
+published in events.
 
-**Endpoint**
+Conditions:
 
-`POST /v1/{tenantId}/subjects/{subjectId}/attachments/{attachmentId}/scan`
+-   Only clean and `Available` files are downloadable.
+-   Online Cool-tier files can be downloadable according to provider
+    behavior.
+-   Archived files must be restored before a download URL is issued.
+-   Deleted, rejected, pending-scan and expired attachments cannot be
+    downloaded.
 
-**Purpose**
+### 8.7 Optional API-side streaming upload
 
-Request an initial scan or an authorized re-scan.
+``` http
+PUT /v1/{tenantId}/subjects/{subjectId}/attachments/{attachmentId}/content
+Content-Type: application/pdf
+Content-Length: 204800
+```
 
-**Response: 202 Accepted**
+The request body is the binary file stream.
 
-```json
+The API streams directly to quarantine storage without buffering the
+entire file. On successful storage completion, it verifies object
+properties, updates metadata and queues scanning. This mode does not
+require a separate completion request.
+
+### 8.8 Optional API-side streaming download
+
+``` http
+GET /v1/{tenantId}/subjects/{subjectId}/attachments/{attachmentId}/content
+```
+
+The API streams the object to the HTTP response. It must not buffer the
+entire file. This is an optional exception path; the normal `/file`
+endpoint returns a read-only signed URL in JSON.
+
+### 8.9 Scan attachment
+
+``` http
+POST /v1/{tenantId}/subjects/{subjectId}/attachments/{attachmentId}/scan
+```
+
+Response: `202 Accepted`
+
+``` json
 {
   "attachmentId": "ATTACHMENT-10001",
   "status": "Scanning",
@@ -719,30 +852,29 @@ Request an initial scan or an authorized re-scan.
 }
 ```
 
-The system must prevent conflicting scan operations for the same attachment.
+Only authorized re-scan requests should be accepted. Prevent conflicting
+scans for the same object version.
 
-## 8.7 Archive Attachment
+### 8.10 Archive attachment
 
-**Endpoint**
+``` http
+POST /v1/{tenantId}/subjects/{subjectId}/attachments/{attachmentId}/archive
+```
 
-`POST /v1/{tenantId}/subjects/{subjectId}/attachments/{attachmentId}/archive`
+Request:
 
-**Request**
-
-```json
+``` json
 {
   "targetTier": "Cool"
 }
 ```
 
-Supported values:
+Supported target values depend on provider capability, initially `Cool`
+and `Archive`.
 
-- `Cool`
-- `Archive`
+Response: `202 Accepted`
 
-**Response: 202 Accepted**
-
-```json
+``` json
 {
   "attachmentId": "ATTACHMENT-10001",
   "operationStatus": "InProgress",
@@ -751,15 +883,15 @@ Supported values:
 }
 ```
 
-## 8.8 Restore Attachment
+### 8.11 Restore attachment
 
-**Endpoint**
+``` http
+POST /v1/{tenantId}/subjects/{subjectId}/attachments/{attachmentId}/restore
+```
 
-`POST /v1/{tenantId}/subjects/{subjectId}/attachments/{attachmentId}/restore`
+Response: `202 Accepted`
 
-**Response: 202 Accepted**
-
-```json
+``` json
 {
   "attachmentId": "ATTACHMENT-10001",
   "status": "Restoring",
@@ -767,58 +899,40 @@ Supported values:
 }
 ```
 
-The attachment metadata endpoint can be used to check restoration progress.
+### 8.12 Delete attachment
 
-## 8.9 Delete Attachment
+``` http
+DELETE /v1/{tenantId}/subjects/{subjectId}/attachments/{attachmentId}
+```
 
-**Endpoint**
+Response: `202 Accepted`
 
-`DELETE /v1/{tenantId}/subjects/{subjectId}/attachments/{attachmentId}`
-
-**Response: 202 Accepted**
-
-```json
+``` json
 {
   "attachmentId": "ATTACHMENT-10001",
   "status": "Deleting"
 }
 ```
 
-Physical storage deletion will be performed asynchronously.
+Physical deletion is asynchronous.
 
-## 8.10 Upload URL Renewal
+### 8.13 Events endpoint
 
-**Endpoint**
+Do not expose a public `POST /attachments/events` endpoint for consumers
+to submit lifecycle events. Lifecycle events must be generated by the
+Attachment Service from its own committed state transitions and
+published through Service Bus. An audit-history read API can be
+introduced separately if required.
 
-`POST /v1/{tenantId}/subjects/{subjectId}/attachments/{attachmentId}/upload-url`
+------------------------------------------------------------------------
 
-This additional endpoint is recommended for long-running uploads or expired upload URLs.
+## 9. API Error Handling
 
-It can issue another temporary URL for the same pending upload session, provided that the session has not been completed or expired.
-
-## 8.11 Events Endpoint Decision
-
-The originally proposed endpoint:
-
-`POST /{tenantId}/attachments/events`
-
-should be removed from the public attachment API.
-
-Attachment lifecycle events must originate from the Attachment Service itself. A consumer should not be able to submit arbitrary events and make them appear as genuine attachment lifecycle changes.
-
-The service will publish events to Azure Service Bus. Consumer subscriptions will be configured independently.
-
-An optional read-only audit/event-history API can be added later if business requirements justify it.
-
----
-
-# 9. API Error Handling
-
-All errors should follow RFC 9457 Problem Details.
+Use RFC 9457 Problem Details.
 
 Example:
 
-```json
+``` json
 {
   "type": "https://example.com/problems/attachment-not-available",
   "title": "Attachment is not available",
@@ -831,101 +945,99 @@ Example:
 
 Recommended status codes:
 
-| HTTP status | Scenario |
-|---|---|
-| 400 | Invalid request |
-| 401 | Authentication failure from gateway |
-| 403 | Authorization or policy failure |
-| 404 | Attachment not found |
-| 409 | Invalid lifecycle transition or archived file |
-| 410 | Expired attachment resource or upload session |
-| 413 | File exceeds configured size limit |
-| 415 | Unsupported file type |
-| 422 | Invalid attachment metadata |
-| 429 | Rate limit exceeded |
-| 500 | Unexpected internal error |
-| 503 | Temporary dependency failure |
+  -----------------------------------------------------------------------
+  HTTP status                         Scenario
+  ----------------------------------- -----------------------------------
+  400                                 Invalid request
 
----
+  401                                 Authentication failure
 
-# 10. Database Design
+  403                                 Authorization or policy failure
 
-## 10.1 Database Technology
+  404                                 Attachment not found
 
-Azure Cosmos DB for NoSQL will be used for attachment metadata.
+  409                                 Invalid lifecycle transition,
+                                      completed upload or conflicting
+                                      operation
 
-The database will store:
+  410                                 Upload session or resource expired
+                                      according to policy
 
-- Attachment metadata.
-- Current attachment state.
-- Storage provider references.
-- Scan results.
-- Lifecycle information.
-- Outbox event documents.
+  413                                 File exceeds configured size
 
-Actual file content must never be stored in Cosmos DB.
+  415                                 Unsupported file type
 
-## 10.2 Partition Key Strategy
+  422                                 Invalid metadata or checksum
+
+  429                                 Rate limit exceeded
+
+  500                                 Unexpected internal error
+
+  503                                 Temporary dependency failure
+  -----------------------------------------------------------------------
+
+------------------------------------------------------------------------
+
+## 10. Database Design
+
+### 10.1 Database technology
+
+Use Azure Cosmos DB for NoSQL for metadata. Store attachment metadata,
+upload-session information, lifecycle state, operation state and outbox
+records. Never store file bytes in Cosmos DB.
+
+### 10.2 Partition key strategy
 
 Recommended hierarchical partition key:
 
-```text
+``` text
 /tenantId
 /subjectId
 /attachmentId
 ```
 
-Logical equivalent:
+Conceptually:
 
-```text
+``` text
 tenantId#subjectId#attachmentId
 ```
 
 Example:
 
-```text
+``` text
 TENANT-0001
-    |
-    EMPLOYEE-10001
-        |
-        ATTACHMENT-10001
+  └── EMPLOYEE-10001
+        └── ATTACHMENT-10001
 ```
 
-This provides:
+This supports point reads when all partition-key components are known
+and prefix-scoped queries by tenant and subject. Tenant-wide queries
+remain broader and should be used selectively.
 
-- Efficient point reads when all partition key values are known.
-- Efficient prefix-scoped queries by tenant and subject.
-- Better distribution of attachments across logical partitions.
-- A natural partition boundary for attachment metadata and its outbox events.
+Attachment and outbox documents that must be atomically committed must
+share the same complete logical partition key. Confirm the selected
+Cosmos DB hierarchical partition-key capabilities, SDK version and
+transactional-batch constraints during implementation.
 
-It also allows attachment metadata and corresponding outbox records to participate in a Cosmos transactional batch because they share the same complete logical partition key.
+### 10.3 Attachment document
 
-A tenant-wide query remains broader than a full point read and should be used selectively.
+Example:
 
-## 10.3 Attachment Document
-
-Example Cosmos DB document:
-
-```json
+``` json
 {
   "id": "ATTACHMENT-10001",
   "docType": "attachment",
-
   "tenantId": "TENANT-0001",
   "subjectId": "EMPLOYEE-10001",
   "attachmentId": "ATTACHMENT-10001",
-
   "sourceService": "employee-service",
-
   "fileName": "employee-document.pdf",
   "contentType": "application/pdf",
   "sizeBytes": 204800,
-
   "checksum": {
     "algorithm": "SHA256",
     "value": "checksum-value"
   },
-
   "storage": {
     "provider": "AzureBlob",
     "accountAlias": "primary",
@@ -934,281 +1046,233 @@ Example Cosmos DB document:
     "objectVersion": null,
     "tier": "Hot"
   },
-
   "upload": {
-    "sessionId": "UPLOAD-10001",
-    "expiresAt": "2026-11-21T14:30:00Z",
-    "completedAt": null
+    "currentSessionId": "UPLOAD-10002",
+    "status": "Pending",
+    "expiresAt": "2026-11-21T15:00:00Z"
   },
-
   "scan": {
     "status": "Pending",
     "engine": null,
     "scannedAt": null,
     "result": null
   },
-
   "status": "AwaitingUpload",
-
   "createdAt": "2026-11-21T14:00:00Z",
   "updatedAt": "2026-11-21T14:00:00Z",
-
   "createdBy": {
     "clientId": "employee-service",
     "actorSubjectId": null
   },
-
   "retentionPolicy": "standard",
   "deletedAt": null
 }
 ```
 
-The actual physical partition key is defined through the hierarchical key paths, not a JSON property containing a concatenated key.
+The active session is shown inline for efficient attachment reads. If
+upload-session audit history is required, store session documents
+separately in the same logical partition, using a distinct `docType` and
+unique ID. Do not store signed URLs.
 
-## 10.4 Outbox Document
-
-Outbox records should be stored in the same Cosmos container as attachment metadata so the two records can be committed atomically.
+### 10.4 Upload-session document
 
 Example:
 
-```json
+``` json
 {
-  "id": "OUTBOX-EVENT-10001",
-  "docType": "outbox",
-
+  "id": "UPLOAD-10002",
+  "docType": "uploadSession",
   "tenantId": "TENANT-0001",
   "subjectId": "EMPLOYEE-10001",
   "attachmentId": "ATTACHMENT-10001",
+  "uploadSessionId": "UPLOAD-10002",
+  "status": "Pending",
+  "objectKey": "quarantine/opaque-object-key-10002",
+  "createdAt": "2026-11-21T14:45:00Z",
+  "expiresAt": "2026-11-21T15:00:00Z",
+  "completedAt": null,
+  "supersededBy": null
+}
+```
 
+### 10.5 Outbox document
+
+Outbox records should be stored in the same Cosmos container and logical
+partition as the attachment state transition.
+
+``` json
+{
+  "id": "OUTBOX-EVENT-10001",
+  "docType": "outbox",
+  "tenantId": "TENANT-0001",
+  "subjectId": "EMPLOYEE-10001",
+  "attachmentId": "ATTACHMENT-10001",
   "eventId": "EVENT-10001",
   "eventType": "AttachmentCreated",
   "eventVersion": 1,
-
   "occurredAt": "2026-11-21T14:00:00Z",
-
   "payload": {
     "attachmentId": "ATTACHMENT-10001",
     "status": "AwaitingUpload"
   },
-
   "traceparent": "00-abc123-def456-01",
   "tracestate": null,
-
   "ttl": 604800
 }
 ```
 
-Outbox records should be immutable after creation and retained for a configurable diagnostic period.
+Outbox records should be immutable after creation and retained for a
+configurable diagnostic period.
 
-The change-feed processor should only publish documents with `docType = outbox`.
+### 10.6 Database consistency
 
-## 10.5 Database Consistency
+For each state transition:
 
-For every state transition:
+1.  Read the attachment and relevant session.
+2.  Validate the current state.
+3.  Apply an optimistic concurrency check using Cosmos ETag.
+4.  Update attachment/session documents.
+5.  Insert the corresponding outbox record.
+6.  Commit the changes using a transactional batch within the same
+    logical partition.
 
-1. Read the attachment metadata.
-2. Validate the current lifecycle state.
-3. Apply an optimistic concurrency check using Cosmos ETag.
-4. Update the metadata.
-5. Insert the corresponding outbox document.
-6. Commit both documents using a transactional batch.
+This prevents a committed metadata transition from being separated from
+its event record.
 
-The batch must use the same complete logical partition key.
+------------------------------------------------------------------------
 
-This prevents a successful metadata update from being committed without its associated event record.
+## 11. Object Storage Architecture
 
----
+### 11.1 Storage abstraction
 
-# 11. Object Storage Architecture
+Business logic must not directly depend on Azure Blob Storage or AWS S3
+SDKs.
 
-## 11.1 Storage Abstraction
+The provider abstraction should support:
 
-The service must not directly couple business operations to Azure Blob Storage.
+-   Create upload authorization.
+-   Inspect object properties and version.
+-   Create read-only download authorization.
+-   Open object stream for optional API streaming.
+-   Promote/copy object from quarantine to clean storage.
+-   Change storage tier.
+-   Restore archived content.
+-   Abort incomplete multipart upload where supported.
+-   Delete object.
+-   Verify checksum or integrity metadata.
 
-Introduce an object storage abstraction.
+Provider-specific implementations may expose additional capabilities for
+multipart transfer, conditional writes and versioning.
 
-Suggested interface responsibilities:
+### 11.2 Provider mapping
 
-```csharp
-public interface IObjectStorageProvider
-{
-    Task<UploadAuthorization> CreateUploadAuthorizationAsync(
-        UploadRequest request,
-        CancellationToken cancellationToken);
+  Capability          Azure Blob Storage   AWS S3
+  ------------------- -------------------- -------------------------
+  Upload URL          SAS URL              Presigned URL
+  Download URL        Read-only SAS        GET presigned URL
+  Object properties   Blob properties      HeadObject
+  Storage tier        Access tier          Storage class
+  Delete              Delete Blob          Delete Object
+  Archive             Archive tier         Glacier storage classes
+  Restore             Rehydration          Restore Object
 
-    Task<ObjectProperties> GetObjectPropertiesAsync(
-        ObjectReference reference,
-        CancellationToken cancellationToken);
+Do not assume that provider tiers have identical retrieval, latency,
+pricing or restore semantics.
 
-    Task<Stream> OpenReadAsync(
-        ObjectReference reference,
-        CancellationToken cancellationToken);
+### 11.3 Quarantine and clean storage
 
-    Task<DownloadAuthorization> CreateDownloadAuthorizationAsync(
-        ObjectReference reference,
-        CancellationToken cancellationToken);
+Use separate containers or buckets:
 
-    Task ChangeTierAsync(
-        ObjectReference reference,
-        StorageTier tier,
-        CancellationToken cancellationToken);
-
-    Task RestoreAsync(
-        ObjectReference reference,
-        CancellationToken cancellationToken);
-
-    Task DeleteAsync(
-        ObjectReference reference,
-        CancellationToken cancellationToken);
-}
-```
-
-This is a conceptual contract. Provider-specific implementations can introduce additional operations for multipart uploads and object promotion.
-
-## 11.2 Provider Implementations
-
-| Capability | Azure Blob Storage | AWS S3 |
-|---|---|---|
-| Upload URL | SAS URL | Presigned URL |
-| Download URL | SAS URL | Presigned URL |
-| Object metadata | Blob properties | S3 object metadata |
-| Storage class | Access tier | Storage class |
-| Deletion | Delete Blob | Delete Object |
-| Archiving | Archive tier | Glacier storage classes |
-| Restoration | Rehydration | Restore Object |
-
-A tenant storage policy can determine which provider handles new attachments.
-
-An attachment must retain its original provider and object reference even if the default provider changes later.
-
-## 11.3 Quarantine and Clean Storage
-
-Use separate logical containers or buckets:
-
-```text
+``` text
 Attachment Storage
-    |
-    |-- quarantine
-    |       |
-    |       |-- Newly uploaded files
-    |       |-- Files awaiting scanning
-    |
-    |-- clean
-            |
-            |-- Successfully scanned files
-            |-- Downloadable attachments
+├── quarantine
+│   ├── New uploads
+│   └── Files awaiting scan
+└── clean
+    ├── Successfully scanned files
+    └── Downloadable attachments
 ```
 
-Recommended processing:
+Processing:
 
-1. Upload to quarantine.
-2. Verify uploaded object.
-3. Scan the file.
-4. Promote clean files to clean storage.
-5. Persist the final object reference and state.
-6. Delete the quarantine copy.
+1.  Upload to quarantine.
+2.  Verify object properties and upload session.
+3.  Scan the file.
+4.  Promote clean content to clean storage using provider-side copy
+    where possible.
+5.  Persist the final object reference and state.
+6.  Delete the quarantine copy.
 
-Rejected files must never be promoted to clean storage.
+Rejected files must never be promoted to clean storage. Use immutable
+object versions or unique keys so a file cannot be replaced between
+scanning and download.
 
-For larger files, provider-side copy operations should be preferred over downloading and re-uploading through the Function.
+------------------------------------------------------------------------
 
----
+## 12. Asynchronous Processing Architecture
 
-# 12. Asynchronous Processing Architecture
+### 12.1 Azure Service Bus topology
 
-## 12.1 Azure Service Bus
+Use separate logical capabilities for internal commands and
+consumer-facing events.
 
-Use two logical messaging capabilities:
+**Commands:**
 
-**Attachment Commands**
+-   `ScanAttachment`
+-   `ArchiveAttachment`
+-   `RestoreAttachment`
+-   `DeleteAttachment`
 
-Used for internal background operations.
+**Events:**
 
-Examples:
-
-- ScanAttachment
-- ArchiveAttachment
-- RestoreAttachment
-- DeleteAttachment
-
-**Attachment Events**
-
-Used for publishing lifecycle events to consuming microservices.
-
-Examples:
-
-- AttachmentAvailable
-- AttachmentRejected
-- AttachmentArchived
-- AttachmentDeleted
+-   `AttachmentAvailable`
+-   `AttachmentRejected`
+-   `AttachmentArchived`
+-   `AttachmentRestored`
+-   `AttachmentDeleted`
 
 Suggested topology:
 
-```text
+``` text
 Azure Service Bus
-    |
-    |-- attachment-commands
-    |       |
-    |       |-- scan subscription
-    |       |-- archive subscription
-    |       |-- restore subscription
-    |       |-- delete subscription
-    |
-    |-- attachment-events
-            |
-            |-- employee-service subscription
-            |-- invoice-service subscription
-            |-- document-service subscription
+├── attachment-commands
+│   ├── scan processor
+│   ├── archive processor
+│   ├── restore processor
+│   └── delete processor
+└── attachment-events
+    ├── employee-service subscription
+    ├── invoice-service subscription
+    └── document-service subscription
 ```
 
-Each consumer should have its own subscription so that one consumer's processing failure does not prevent other consumers from receiving events.
+Each consuming microservice should have its own subscription so that one
+consumer's failure does not block other consumers.
 
-## 12.2 Transactional Outbox Pattern
+### 12.2 Transactional outbox
 
-A direct Cosmos DB write followed by a Service Bus publish introduces a consistency problem.
+Do not update Cosmos DB and then publish directly to Service Bus as two
+unrelated operations. A failure between the two can lose an event.
 
-For example:
+Use the transactional outbox:
 
-1. Cosmos DB successfully updates attachment metadata.
-2. Service Bus becomes unavailable.
-3. Event publication fails.
-4. The attachment state changes, but downstream consumers never receive the event.
+1.  Update attachment/session metadata.
+2.  Insert an outbox document in the same Cosmos transactional batch.
+3.  A Cosmos DB change-feed processor detects the outbox record.
+4.  The publisher sends the event to Service Bus.
+5.  The publisher records publication progress or uses a replay-safe
+    strategy.
 
-To avoid this, use the transactional outbox pattern.
+The publisher must tolerate duplicate publication. Use the outbox event
+ID as the Service Bus `MessageId` and enable broker duplicate detection
+where appropriate. Consumer-side idempotency remains mandatory.
 
-```mermaid
-sequenceDiagram
-    participant API as Attachment API
-    participant DB as Cosmos DB
-    participant CF as Change Feed
-    participant SB as Service Bus
-    participant FN as Azure Function
+### 12.3 Event envelope
 
-    API->>DB: Transactional batch
-    Note over DB: Update attachment + create outbox event
-    DB-->>API: Commit successful
+Use a versioned event envelope, preferably following CloudEvents
+conventions.
 
-    API-->>API: Return accepted response
-
-    DB->>CF: Detect outbox document
-    CF->>SB: Publish message
-    SB->>FN: Deliver message
-    FN->>FN: Process command
-```
-
-The change-feed publisher must tolerate duplicate deliveries.
-
-Use the outbox event ID as the Service Bus `MessageId`, enable duplicate detection where appropriate and implement consumer-side idempotency.
-
-Duplicate detection is an additional protection, not a replacement for idempotent processing.
-
-## 12.3 Message Envelope
-
-Use a versioned integration-event contract, preferably based on CloudEvents conventions.
-
-Example:
-
-```json
+``` json
 {
   "specversion": "1.0",
   "id": "EVENT-10001",
@@ -1217,7 +1281,6 @@ Example:
   "subject": "TENANT-0001/EMPLOYEE-10001/ATTACHMENT-10001",
   "time": "2026-11-21T14:10:00Z",
   "datacontenttype": "application/json",
-
   "data": {
     "tenantId": "TENANT-0001",
     "subjectId": "EMPLOYEE-10001",
@@ -1227,442 +1290,328 @@ Example:
 }
 ```
 
-The trace context should additionally be propagated through Service Bus application properties.
+Propagate `traceparent` and `tracestate` in Service Bus application
+properties. Never include signed URLs, access tokens or file content.
 
-Messages must not contain:
+### 12.4 Delivery guarantees
 
-- Actual file content.
-- SAS URLs.
-- Presigned URLs.
-- Access tokens.
-- Credentials.
-- Unnecessary personal information.
+Assume at-least-once delivery. Every consumer must:
 
-## 12.4 Delivery Guarantees
+-   Handle duplicate messages.
+-   Validate event version.
+-   Track processed event IDs where needed.
+-   Retry transient failures.
+-   Move repeatedly failing messages to DLQ.
+-   Support controlled DLQ replay.
 
-Assume at-least-once message delivery.
+Do not claim exactly-once processing across Cosmos DB and Service Bus.
+Use sessions only where strict per-attachment ordering is necessary;
+otherwise use state validation and ETag concurrency.
 
-Every consumer must:
+------------------------------------------------------------------------
 
-- Handle duplicate events.
-- Validate the event version.
-- Track processed event IDs where required.
-- Handle retries.
-- Move repeatedly failing messages to the DLQ.
-- Support controlled DLQ replay.
+## 13. Azure Functions Design
 
-Do not assume exactly-once processing across Cosmos DB and Service Bus.
+### 13.1 Function responsibilities
 
-Use message sessions only when strict ordering of operations for the same attachment is required. Otherwise, state validation and ETag-based concurrency control should handle competing operations.
+  -----------------------------------------------------------------------
+  Function                Trigger                 Responsibility
+  ----------------------- ----------------------- -----------------------
+  Outbox publisher        Cosmos DB Change Feed   Publish outbox records
+                                                  to Service Bus
 
----
+  Scan processor          Service Bus             Scan and validate
+                                                  uploaded content
 
-# 13. Azure Functions Design
+  Archive processor       Service Bus             Change storage tier
 
-## 13.1 Function Responsibilities
+  Restore processor       Service Bus             Restore archived
+                                                  content
 
-| Function | Trigger | Responsibility |
-|---|---|---|
-| Outbox Publisher | Cosmos DB Change Feed | Publish outbox records to Service Bus |
-| Scan Processor | Service Bus | Execute attachment scanning |
-| Archive Processor | Service Bus | Change storage tier |
-| Restore Processor | Service Bus | Restore archived attachment |
-| Delete Processor | Service Bus | Remove object and complete deletion |
-| Upload Expiration Processor | Timer | Expire incomplete upload sessions |
-| Storage Reconciliation Processor | Timer / Storage Events | Detect incomplete or inconsistent storage operations |
+  Delete processor        Service Bus             Delete object and
+                                                  complete deletion
 
-The Functions application should use the .NET isolated worker model.
+  Upload expiration       Timer                   Expire upload sessions
+  processor                                       and incomplete uploads
 
-## 13.2 Scan Processing
+  Storage reconciliation  Timer / provider events Detect and repair
+  processor                                       incomplete or
+                                                  inconsistent operations
+  -----------------------------------------------------------------------
 
-The recommended scan flow:
+Use the .NET isolated worker model.
 
-1. Receive a scan command.
-2. Retrieve attachment metadata.
-3. Validate attachment state and object reference.
-4. Retrieve the file from quarantine storage.
-5. Validate file signatures and actual content.
-6. Execute malware scanning.
-7. If clean, promote the object to clean storage.
-8. Update Cosmos DB to `Available`.
-9. Create the corresponding outbox event.
-10. Complete the Service Bus message.
+### 13.2 Scan processing
 
-For malicious or unsupported files:
+1.  Receive scan command.
+2.  Retrieve attachment and session metadata.
+3.  Validate state and object version.
+4.  Read the object from quarantine storage.
+5.  Validate file signature and actual content.
+6.  Execute malware scanning.
+7.  If clean, promote the object to clean storage.
+8.  Update Cosmos DB to `Available` and create an outbox event
+    atomically.
+9.  Complete the Service Bus message.
 
-- Do not promote the object.
-- Update the scan result.
-- Retain or delete the quarantined file according to policy.
-- Publish the appropriate event.
+For malicious or unsupported files, do not promote the object. Record
+the result, retain or delete the quarantine object according to policy,
+and publish the appropriate event.
 
-## 13.3 Do We Need Durable Functions?
+### 13.3 Durable Functions decision
 
-**Recommendation: Do not use Durable Functions in the initial implementation.**
+Durable Functions are **not required for the initial implementation**.
+The current operations are independent queue-driven jobs and can be
+implemented using ordinary Service Bus-triggered Azure Functions.
 
-The current operations are independent asynchronous jobs:
+Consider Durable Functions later if requirements introduce long-running
+orchestrations with conditional branches, external-event waits, durable
+timers, complex compensation or multi-service coordination.
 
-- Scanning
-- Archiving
-- Restoring
-- Deleting
-- Upload expiration
+Service Bus, idempotent Functions, Cosmos state transitions and
+reconciliation are sufficient for the initial design.
 
-These operations can be implemented using normal Service Bus-triggered Azure Functions.
+------------------------------------------------------------------------
 
-Durable Functions introduce additional orchestration state and operational complexity that are not presently justified.
+## 14. Archiving and Storage Lifecycle
 
-Use Durable Functions later when requirements include:
+### 14.1 Hot and Cool
 
-- Multi-stage workflows with conditional branches.
-- Long-running workflows waiting for external events.
-- Complex orchestration with multiple dependent services.
-- Compensation and recovery across multiple operations.
-- Long-running business processes that require durable timers.
+Cool storage is suitable for infrequently accessed files that still need
+online access. Provider access charges and retrieval characteristics
+must be considered.
 
-For the current design, Service Bus plus idempotent Functions and Cosmos DB state transitions are sufficient.
+### 14.2 Archive
 
----
+Archive is suitable for long-term retention where immediate access is
+not required. Azure Blob Archive is offline and must be rehydrated to an
+online tier before download. AWS Glacier classes have their own restore
+semantics. The service must expose a `Restoring` state and must not
+issue a download URL until the provider confirms the object is readable.
 
-# 14. Archiving and Storage Lifecycle
+### 14.3 Example lifecycle policy
 
-## 14.1 Hot to Cool
-
-Cool storage is appropriate for attachments that are accessed infrequently but must remain available for immediate access.
-
-This transition should normally be handled through the storage provider API.
-
-## 14.2 Hot to Archive
-
-Archive storage is suitable for long-term retention where immediate access is not required.
-
-Important: Azure Archive is an offline tier. An archived blob cannot be downloaded directly. It must first be rehydrated into an online tier.
-
-Restoration can take several hours and may take up to approximately 15 hours under standard-priority rehydration for eligible blobs.
-
-Therefore:
-
-- Use Cool when files need to remain immediately accessible.
-- Use Archive when delayed restoration is acceptable.
-- Return an appropriate restoration-required response when an archived file is requested.
-
-The AWS storage abstraction must map equivalent concepts carefully because S3 storage classes have different retrieval characteristics.
-
-## 14.3 Automated Lifecycle Policies
-
-Storage lifecycle management should be considered for predictable retention transitions.
-
-For example:
-
-```text
+``` text
 Hot
- |
- | After 30 days without qualifying access
- v
-Cool
- |
- | After 180 days
- v
-Archive
- |
- | After retention expiry
- v
-Delete
+  └── after configured inactivity/age → Cool
+        └── after configured retention interval → Archive
+              └── after retention expiry → Delete
 ```
 
-These values are examples only. Actual retention periods must be configurable and should be agreed with business and compliance requirements.
+The time intervals are policy examples, not fixed requirements.
+Configure them according to business, legal and compliance needs. Avoid
+automatically archiving files that have active business workflows or
+legal holds.
 
----
+------------------------------------------------------------------------
 
-# 15. Performance, Latency and Throughput
+## 15. Performance, Latency, Throughput and Concurrency
 
-The file transfer operation is handled by object storage. Therefore, API performance and file-transfer performance must be measured independently.
+The following are initial engineering targets for load testing, not
+provider guarantees or measured capacity.
 
-The following values are proposed initial engineering targets, not guaranteed cloud-provider SLAs.
+### 15.1 API latency targets
 
-## 15.1 API Latency Targets
+  Operation                 P95 target   P99 target
+  ----------------------- ------------ ------------
+  Create attachment             300 ms       750 ms
+  Get metadata                  150 ms       400 ms
+  Generate download URL         300 ms       750 ms
+  Renew upload session          400 ms       900 ms
+  Complete upload               500 ms     1,000 ms
+  Initiate scan                 300 ms       750 ms
+  Initiate archive              300 ms       750 ms
+  Initiate restore              300 ms       750 ms
+  Initiate delete               300 ms       750 ms
 
-| Operation | Target P95 | Target P99 |
-|---|---:|---:|
-| Create attachment | 300 ms | 750 ms |
-| Get metadata | 150 ms | 400 ms |
-| Generate download authorization | 300 ms | 750 ms |
-| Complete upload | 500 ms | 1,000 ms |
-| Initiate scan | 300 ms | 750 ms |
-| Initiate archive | 300 ms | 750 ms |
-| Initiate restore | 300 ms | 750 ms |
-| Initiate delete | 300 ms | 750 ms |
+Targets exclude actual file transfer, scanning and archive rehydration
+duration.
 
-These measurements exclude the actual upload, download, archive rehydration and malware-scanning duration.
+### 15.2 Asynchronous processing targets
 
-## 15.2 Async Processing Targets
+  -----------------------------------------------------------------------
+  Operation                           Initial target
+  ----------------------------------- -----------------------------------
+  Outbox-to-Service-Bus publication   P95 under 5 seconds
 
-| Operation | Proposed target |
-|---|---|
-| Outbox-to-Service-Bus publication | P95 under 5 seconds |
-| Command pickup under normal load | P95 under 5 seconds |
-| Scan completion | Establish size-based targets through benchmarking |
-| Metadata update after completed scan | Within 5 seconds of scan completion |
-| Tier transition | Provider-dependent; report actual completion |
-| Archive restoration | Provider-dependent; report actual completion |
+  Command pickup under normal load    P95 under 5 seconds
 
-Scanning latency must be benchmarked against representative file sizes and types. A single latency target across all file sizes would be misleading.
+  Metadata update after scan          Within 5 seconds of scan completion
+  completes
 
-## 15.3 Initial Capacity Planning
+  Scan duration                       Establish size/type-based targets
+                                      by benchmark
 
-For the first production-capacity exercise, consider this planning envelope:
+  Tier transition                     Provider-dependent; report actual
+                                      completion
 
-| Metric | Initial target |
-|---|---:|
-| Metadata API sustained throughput | 100 requests/second |
-| Metadata API burst throughput | 300 requests/second |
-| Concurrent upload/download sessions | 1,000 |
-| Concurrent scan jobs | Configurable and resource-bounded |
-| Background processing | Independent horizontal scaling |
+  Archive restoration                 Provider-dependent; report actual
+                                      completion
+  -----------------------------------------------------------------------
 
-These are initial test targets, not claims about verified platform capacity.
+### 15.3 Initial capacity planning envelope
 
-File-transfer throughput must be calculated separately based on:
+  Metric                                                Initial test target
+  ------------------------------------- -----------------------------------
+  Metadata API sustained throughput                     100 requests/second
+  Metadata API burst throughput                         300 requests/second
+  Concurrent upload/download sessions                                 1,000
+  Concurrent scan jobs                    Configurable and resource-bounded
 
-- Average file size.
-- Maximum file size.
-- Concurrent transfers.
-- Storage account limits.
-- Storage region.
-- Client network bandwidth.
-- Provider performance and quotas.
+These values are workload test targets, not guaranteed production
+capacity.
 
-## 15.4 Cosmos DB Throughput
+File transfer throughput must be calculated separately using average/max
+file size, concurrent transfers, storage account quotas, region, client
+bandwidth and provider limits.
 
-Cosmos DB throughput should be established through representative load tests.
+### 15.4 Cosmos DB throughput
 
-Recommended approach:
+Start with autoscale throughput where appropriate and measure RU
+consumption for each API operation. Optimize indexing, avoid unnecessary
+cross-partition queries, monitor throttling and hot logical partitions,
+and size throughput using representative load tests. Do not choose a
+fixed RU/s value without workload and document-size measurements.
 
-- Start with autoscale RU/s.
-- Measure RU consumption for each API operation.
-- Optimize indexing policies.
-- Avoid unnecessary cross-partition queries.
-- Monitor throttling responses.
-- Review hot logical partitions.
-- Scale RU/s according to actual workload.
+### 15.5 Concurrency and idempotency
 
-Do not assign a fixed RU/s value without an expected document size, request rate and indexing strategy.
+Use Cosmos ETags and conditional updates for state transitions. For
+example, concurrent archive and delete requests must not both win if
+their resulting states conflict.
 
----
+Use `Idempotency-Key` for create, renew session, complete upload, scan,
+archive, restore and delete operations. Persist request scope, request
+hash and original result so retries return the original outcome. Reusing
+a key with a different request payload should return a conflict.
 
-# 16. Concurrency and Idempotency
+Allow only one active upload session per attachment. Use a unique object
+key for every session. Permit only one active scan per object version.
+Bound worker parallelism based on CPU, memory, scanner capacity, file
+size and storage bandwidth.
 
-Concurrency is important because multiple microservices may reference or operate on the same attachment.
+------------------------------------------------------------------------
 
-## 16.1 Optimistic Concurrency
+## 16. Reliability and Failure Handling
 
-Use Cosmos DB ETags and conditional updates.
+### 16.1 Retry policy
 
-Example:
+Use exponential backoff with jitter for transient Cosmos DB, Service
+Bus, storage and scanner errors. Do not retry permanent failures such as
+invalid file type or confirmed malware.
 
-Two consumers request archiving and deletion at the same time.
+### 16.2 Dead-letter queue
 
-Only one valid state transition should succeed. The other operation must detect the state change and return an appropriate conflict response or be safely handled as an idempotent duplicate.
+Capture message ID, event type, attachment ID, tenant ID, failure
+category, safe error details, retry count and trace context. Provide
+monitoring and controlled reprocessing. Do not include signed URLs,
+tokens or file content.
 
-## 16.2 Idempotency
+### 16.3 Incomplete upload reconciliation
 
-Recommended operations requiring idempotency:
+Handle cases where:
 
-- Create attachment.
-- Complete upload.
-- Request scan.
-- Archive attachment.
-- Restore attachment.
-- Delete attachment.
+-   Metadata was created but upload never started.
+-   Upload succeeded but completion was never called.
+-   Signed URL expired.
+-   Upload authorization was reused or the client lost the response.
+-   Multipart upload was abandoned.
+-   Storage succeeded but the Cosmos state update failed.
 
-Use the `Idempotency-Key` request header.
+A scheduled process must compare upload-session metadata with provider
+object state, finalize verified uploads where safe, expire stale
+sessions and clean orphaned objects.
 
-The service should persist the relationship between the idempotency key, request scope, result and resulting attachment or operation identifier.
+### 16.4 Storage/database inconsistency
 
-Repeated requests with the same key and same request intent should return the original result.
+Cosmos DB and object storage do not share a distributed transaction. Use
+unique object keys, immutable object versions, idempotent copy/delete
+operations and periodic reconciliation to repair partial failures.
 
-## 16.3 Upload Concurrency
+------------------------------------------------------------------------
 
-An attachment should have only one active upload session.
+## 17. Security and Logging Compliance
 
-Use:
+### 17.1 Signed URL policy
 
-- Unique object keys.
-- Short-lived upload authorization.
-- Upload-session validation.
-- Object version or ETag checks.
-- Completion-state validation.
+Suggested initial validity:
 
-An upload session must not be allowed to overwrite a completed attachment.
+  URL type   Suggested validity
+  ---------- --------------------
+  Upload     10--15 minutes
+  Download   2--5 minutes
 
-## 16.4 Scan Concurrency
+Values must be configurable. Upload duration, file size and client
+network conditions may require a longer upload URL lifetime or a
+multipart/resumable upload strategy.
 
-Only one active scan operation should be permitted per attachment version.
+For Azure, prefer User Delegation SAS signed using Microsoft Entra
+credentials and managed identity. For AWS, use presigned requests
+created with the service workload identity.
 
-A repeated scan request should either return the existing scan operation or initiate a new authorized scan after the previous operation finishes.
+Signed URLs are bearer credentials. Never persist them in Cosmos DB,
+publish them to Service Bus, include them in logs or traces, or expose
+them in error messages.
 
-## 16.5 Worker Concurrency
+### 17.2 Identity and authorization
 
-Service Bus worker concurrency must be configurable.
+Use gateway-authenticated M2M identity. Validate tenant and subject
+scope. Invoke the IDP Policy Check API when additional policy validation
+is required. Separate service identity from an optional acting
+user/subject identity.
 
-Scanning is comparatively CPU- and memory-intensive. Do not process unlimited messages per Function instance.
-
-Use bounded parallel execution based on:
-
-- Available CPU.
-- Available memory.
-- File size.
-- Scanner capacity.
-- Storage bandwidth.
-
-Monitor queue length and oldest-message age to determine when additional workers are required.
-
----
-
-# 17. Reliability and Failure Handling
-
-## 17.1 Retry Strategy
-
-Use retry policies for transient errors such as:
-
-- Temporary Cosmos DB failures.
-- Service Bus connectivity issues.
-- Storage throttling.
-- Temporary scanner unavailability.
-- Network timeouts.
-
-Use exponential backoff with jitter.
-
-Do not retry permanent failures such as invalid file type or a confirmed malware detection.
-
-## 17.2 Dead-Letter Queue
-
-Messages that exceed their retry limit should be moved to the appropriate DLQ.
-
-The DLQ process should capture:
-
-- Message ID.
-- Event type.
-- Attachment ID.
-- Tenant ID.
-- Failure category.
-- Error details.
-- Retry count.
-- Original trace context.
-
-Provide monitoring and controlled reprocessing.
-
-## 17.3 Incomplete Upload Reconciliation
-
-The system must handle cases where:
-
-- Metadata was created but the file was never uploaded.
-- The file was uploaded but completion was never called.
-- Upload authorization expired.
-- Storage upload succeeded but the completion request timed out.
-
-A scheduled reconciliation process should identify these conditions.
-
-Incomplete uploads should expire based on a configurable policy.
-
-## 17.4 Storage and Database Inconsistency
-
-Because Cosmos DB and object storage do not share a distributed transaction, the system must tolerate partial failures.
-
-For example, scanning may promote a file successfully, but the Cosmos DB state update may fail.
-
-Use immutable object versions, idempotent promotion and deletion operations, and periodic reconciliation to repair inconsistent states.
-
----
-
-# 18. Security and Logging Compliance
-
-## 18.1 Signed URL Security
-
-Upload and download URLs are temporary bearer credentials.
-
-Recommended initial expiration policies:
-
-| URL type | Suggested validity |
-|---|---|
-| Upload | 10–15 minutes |
-| Download | 2–5 minutes |
-
-Final values must account for file size and expected network conditions.
-
-For Azure, prefer User Delegation SAS signed using Microsoft Entra credentials and managed identity.
-
-For AWS, use presigned S3 requests using the service's workload identity.
-
-Use single-object permissions and minimum required operations.
-
-## 18.2 Data Logging Classification
+### 17.3 Logging classification
 
 Never log:
 
-- SAS tokens.
-- Presigned URLs.
-- Authorization headers.
-- Access tokens.
-- File content.
-- Storage credentials.
-- Unnecessary personal information.
+-   SAS or presigned URLs.
+-   Authorization headers or access tokens.
+-   Storage credentials.
+-   File content.
+-   Unnecessary personal information.
 
-Treat tenant identifiers, subject identifiers, attachment identifiers and file hashes according to the organization's data classification policy.
+Treat tenant IDs, subject IDs, attachment IDs and file hashes according
+to the organization's data classification policy. Use structured logs
+and avoid high-cardinality identifiers as metric dimensions.
 
-Use structured logging and avoid placing high-cardinality identifiers in metric dimensions.
+### 17.4 Audit
 
-## 18.3 Audit Logging
+Audit attachment creation, upload completion, scan result, URL issuance,
+archive, restore and deletion. Distinguish `DownloadUrlIssued` from an
+actual successful download. Provider data-plane logs can be used to
+observe actual object reads where required.
 
-Important attachment operations should have an auditable record:
+------------------------------------------------------------------------
 
-- Attachment created.
-- Upload completed.
-- Download URL issued.
-- Scan completed.
-- Archive requested.
-- Restore requested.
-- Attachment deleted.
+## 18. OpenTelemetry and Distributed Tracing
 
-Distinguish between `DownloadUrlIssued` and an actual successful download. Issuing a URL does not prove that the file was downloaded.
+### 18.1 Trace propagation
 
-Actual storage read activity can be observed separately through provider-level data-plane logs.
+Use W3C Trace Context:
 
----
-
-# 19. OpenTelemetry and Distributed Tracing
-
-Observability must cover the entire request lifecycle.
-
-## 19.1 Trace Propagation
-
-Use W3C Trace Context.
-
-Important headers:
-
-```http
+``` http
 traceparent
 tracestate
 ```
 
-Propagation must work across:
+Propagate context across:
 
-1. Calling microservice.
-2. API Gateway.
-3. Attachment API.
-4. Cosmos DB operations.
-5. Cosmos change-feed publisher.
-6. Azure Service Bus.
-7. Azure Functions.
-8. Object storage operations.
-9. Scanning engine.
+1.  Consuming microservice.
+2.  API Gateway.
+3.  Attachment API.
+4.  Cosmos DB operations.
+5.  Cosmos change-feed publisher.
+6.  Azure Service Bus.
+7.  Azure Functions.
+8.  Object storage.
+9.  Malware scanner.
 
-For asynchronous messages, preserve the originating trace context in Service Bus application properties and create the appropriate consumer spans.
+For asynchronous work, preserve the originating trace context in Service
+Bus application properties and create consumer spans linked to the
+originating context as appropriate.
 
-## 19.2 Activity Sources
+### 18.2 Activity sources
 
-Suggested activity sources:
-
-```text
+``` text
 Platform.Attachment.Api
 Platform.Attachment.Application
 Platform.Attachment.Infrastructure
@@ -1670,265 +1619,320 @@ Platform.Attachment.Worker
 Platform.Attachment.Scanner
 ```
 
-## 19.3 Metrics
+### 18.3 Metrics
 
-Recommended metrics:
+  Metric                                      Purpose
+  ------------------------------------------- --------------------------
+  `attachment_api_request_duration`           API latency
+  `attachment_created_total`                  Creation volume
+  `attachment_upload_completed_total`         Upload completion volume
+  `attachment_upload_session_renewed_total`   Renewal volume
+  `attachment_download_url_issued_total`      URL issuance volume
+  `attachment_file_size_bytes`                File-size distribution
+  `attachment_scan_duration`                  Scanning performance
+  `attachment_scan_failed_total`              Scan errors
+  `attachment_scan_malicious_total`           Malware detection
+  `attachment_archive_duration`               Archive performance
+  `attachment_restore_duration`               Restoration performance
+  `attachment_queue_depth`                    Pending background work
+  `attachment_oldest_message_age`             Queue delay
+  `attachment_outbox_lag`                     Event publication delay
+  `attachment_dlq_messages`                   Failed messages
+  `attachment_cosmos_ru_consumed`             Database consumption
 
-| Metric | Purpose |
-|---|---|
-| attachment_api_request_duration | API latency |
-| attachment_created_total | Attachment creation volume |
-| attachment_upload_completed_total | Upload completion volume |
-| attachment_download_url_issued_total | Download authorization volume |
-| attachment_file_size_bytes | File-size distribution |
-| attachment_scan_duration | Scanning performance |
-| attachment_scan_failed_total | Scan errors |
-| attachment_scan_malicious_total | Malware detection |
-| attachment_archive_duration | Archiving performance |
-| attachment_restore_duration | Restoration performance |
-| attachment_queue_depth | Pending background operations |
-| attachment_oldest_message_age | Queue processing delay |
-| attachment_outbox_lag | Event publication delay |
-| attachment_dlq_messages | Failed background messages |
-| attachment_cosmos_ru_consumed | Database consumption |
+Do not use tenant ID, subject ID or attachment ID as metric labels
+because of cardinality. Put those identifiers in appropriately protected
+traces/logs instead.
 
-## 19.4 Structured Logs
+### 18.4 Structured logs
 
-Every log entry should provide relevant information such as:
+Include timestamp, severity, service, environment, operation, trace ID,
+span ID, correlation ID, outcome, dependency and safe error category.
+Apply retention, masking and access control according to compliance
+requirements.
 
-- Timestamp.
-- Severity.
-- Service name.
-- Environment.
-- Operation.
-- Trace ID.
-- Span ID.
-- Correlation ID.
-- Attachment operation outcome.
-- Error category.
-- Dependency name.
+------------------------------------------------------------------------
 
-Keep sensitive values out of logs.
+## 19. Deployment and Infrastructure
 
-Retention, access control, data masking and export must follow the organization's logging and compliance requirements.
+### 19.1 Hosting
 
----
+**Attachment API:** Stateless ASP.NET Core Minimal API hosted on Azure
+Container Apps or Azure App Service, according to platform standards.
 
-# 20. Deployment and Infrastructure Considerations
+**Background processing:** Azure Functions using the .NET isolated
+worker model.
 
-## 20.1 Application Hosting
+Confirm the selected Azure Functions runtime, hosting plan, operating
+system and .NET 11 support at deployment time. Keep the API and worker
+deployment independently scalable.
 
-**Attachment API**
+### 19.2 Initial Azure infrastructure
 
-Use a stateless ASP.NET Core Minimal API deployment. Azure Container Apps or Azure App Service can host the API, depending on the organization's existing platform conventions.
-
-**Background Processing**
-
-Use Azure Functions on the .NET isolated worker model.
-
-.NET 11 is supported by Azure Functions 4.x isolated workers. For Linux deployments targeting .NET 10 or later, use an appropriate supported hosting plan such as Flex Consumption rather than the legacy Linux Consumption plan.
-
-## 20.2 Infrastructure Components
-
-Recommended initial Azure infrastructure:
-
-```text
+``` text
 Resource Group
-    |
-    |-- Attachment API
-    |
-    |-- Azure Functions App
-    |
-    |-- Azure Cosmos DB
-    |       |
-    |       |-- Attachments Container
-    |       |-- Change Feed Lease Container
-    |
-    |-- Azure Service Bus
-    |       |
-    |       |-- Attachment Commands
-    |       |-- Attachment Events
-    |       |-- Dead Letter Queues
-    |
-    |-- Azure Blob Storage
-    |       |
-    |       |-- Quarantine Container
-    |       |-- Clean Container
-    |
-    |-- Key Vault
-    |
-    |-- OpenTelemetry Exporter / Observability Backend
+├── Attachment API
+├── Azure Functions App
+├── Azure Cosmos DB
+│   ├── Attachments container
+│   └── Change-feed lease container
+├── Azure Service Bus
+│   ├── Attachment commands
+│   ├── Attachment events
+│   └── Dead-letter queues
+├── Azure Blob Storage
+│   ├── Quarantine container
+│   └── Clean container
+├── Key Vault
+└── OpenTelemetry exporter / observability backend
 ```
 
-The AWS provider can be introduced using an additional storage implementation without changing the attachment domain model.
+AWS S3 can be introduced through an additional storage provider
+implementation without changing attachment domain behavior.
 
-## 20.3 Identity and Secrets
+### 19.3 Identity and networking
 
-Use:
+Use managed identity for Azure dependencies and workload identity or
+equivalent short-lived credentials for external cloud access. Use Key
+Vault only for secrets that cannot be eliminated through workload
+identity. Separate API and worker identities and grant least privilege.
 
-- Managed Identity for Azure dependencies.
-- Workload identity or equivalent short-lived credentials for external cloud access.
-- Key Vault for secrets that cannot be eliminated through workload identity.
-- Separate identities for API and background processors.
-- Least-privilege role assignments.
+Prefer private connectivity to platform dependencies where supported.
+Direct uploads/downloads also require the consuming service or client to
+reach the selected object-storage endpoint.
 
-## 20.4 Network
+------------------------------------------------------------------------
 
-Where supported by the consuming services, prefer private network connectivity to platform dependencies.
+## 20. Cost Optimization
 
-For direct object uploads and downloads, network connectivity must also permit the consuming service to reach the selected storage endpoint.
+1.  **Avoid duplicate uploads:** Microservices store references to a
+    shared attachment.
+2.  **Direct transfer:** Avoid API compute and bandwidth for normal file
+    transfers.
+3.  **Centralized scanning:** Share scanner integration and operational
+    processes.
+4.  **Storage lifecycle:** Move content to Cool or Archive according to
+    policy.
+5.  **Independent workers:** Scale background processing based on queue
+    demand.
+6.  **Metadata-only database:** Keep file bytes out of Cosmos DB.
+7.  **API streaming by exception:** Use it only where network or
+    integration constraints justify the additional API cost.
 
-Cross-cloud deployments may require explicit private connectivity or carefully restricted HTTPS access.
+The cost model must include centralized storage, scanning, cross-service
+data transfer, retrieval charges, Service Bus, Cosmos DB and operational
+ownership. The Attachment Service is a shared critical platform
+dependency and must be provisioned and monitored accordingly.
 
----
+------------------------------------------------------------------------
 
-# 21. Cost Optimization
+## 21. Key Architectural Decisions
 
-The proposed service should reduce costs through the following mechanisms:
+  -----------------------------------------------------------------------
+  Decision                Recommendation          Reason
+  ----------------------- ----------------------- -----------------------
+  API                     .NET 11 Minimal API     Lightweight control
+                                                  plane
 
-**1. No repeated file uploads**
+  Worker                  .NET isolated Azure     Independent background
+                          Functions               scaling
 
-Microservices persist an attachment reference instead of storing duplicate files.
+  Durable Functions       Not initially           Current jobs are
+                                                  independent
+                                                  queue-driven operations
 
-**2. Direct storage transfer**
+  Messaging               Azure Service Bus       Reliable asynchronous
+                                                  commands and fan-out
 
-The API does not pay the compute and bandwidth cost of proxying every upload and download.
+  Event consistency       Cosmos transactional    Prevent lost events
+                          outbox                  after committed state
+                                                  changes
 
-**3. Shared scanning**
+  Metadata                Cosmos DB for NoSQL     Scalable metadata
+                                                  repository
 
-Scanning logic and infrastructure are managed centrally.
+  Partition key           Tenant → Subject →      Efficient point reads
+                          Attachment              and subject-scoped
+                                                  access
 
-**4. Storage lifecycle**
+  Default upload          Direct SAS/presigned    Avoid API payload
+                          URL                     proxying
 
-Frequently accessed files remain in Hot storage, while older files move to Cool or Archive based on policy.
+  Optional upload         API streaming           Support consumers
+                                                  without direct storage
+                                                  connectivity
 
-**5. Asynchronous workers**
+  Default download        JSON containing         Read-only, direct
+                          GET-only signed URL     object download
 
-Background processing scales according to queue demand rather than maintaining unnecessarily large API instances.
+  Optional download       API streaming           Exception path for
+                                                  restricted consumers
 
-**6. Metadata optimization**
+  URL renewal             PUT upload-session      Replace current pending
+                          resource                session safely
 
-Cosmos DB stores metadata only, avoiding expensive file-content storage and retrieval.
+  Renewal reconciliation  Inspect storage before  Avoid duplicate uploads
+                          issuing new URL
 
-The business benefit must also be compared against the operational cost of centralized storage, scanning and cross-service access. The Attachment Service becomes a shared critical platform dependency and must be provisioned accordingly.
+  Object key              New unique key per      Prevent stale URL
+                          upload session          overwrite
 
----
+  Scanning                Pluggable scanner       Centralized,
+                                                  replaceable integration
 
-# 22. Key Architectural Decisions
+  Availability            Only after clean scan   Prevent unsafe
+                                                  downloads
 
-| Decision | Recommendation | Reason |
-|---|---|---|
-| API technology | .NET 11 Minimal API | Lightweight control-plane API |
-| Background processing | .NET 11 Azure Functions isolated worker | Independently scalable processing |
-| Durable Functions | Not required initially | Current operations are independent queue-driven jobs |
-| Messaging | Azure Service Bus | Reliable asynchronous processing and fan-out |
-| Event consistency | Cosmos transactional outbox | Avoid lost integration events |
-| Metadata | Cosmos DB | Scalable metadata repository |
-| Partitioning | Tenant → Subject → Attachment | Efficient lookup and distribution |
-| File storage | Azure Blob / AWS S3 abstraction | Provider independence |
-| Upload mechanism | SAS / Presigned URL | Direct client-to-storage transfer |
-| Scan strategy | Pluggable scanner | Centralized, replaceable scanning |
-| File availability | Only after successful scan | Prevent unsafe downloads |
-| Archive | Asynchronous storage-tier operation | Cost optimization |
-| Concurrency | ETag + idempotency | Safe concurrent operations |
-| Observability | OpenTelemetry | End-to-end tracing and metrics |
+  Archive                 Asynchronous tier       Cost optimization
+                          operation
 
----
+  Concurrency             ETag and idempotency    Safe retries and
+                                                  concurrent transitions
 
-# 23. Implementation Phases
+  Observability           OpenTelemetry           End-to-end traces and
+                                                  metrics
+  -----------------------------------------------------------------------
 
-## Phase 1: Core Attachment Management
+------------------------------------------------------------------------
 
-Implement:
+## 22. Implementation Phases
 
-- Minimal API.
-- Cosmos DB metadata repository.
-- Tenant and subject-based resource model.
-- Azure Blob Storage provider.
-- SAS generation.
-- Direct upload and download.
-- Upload completion.
-- Basic deletion.
-- OpenTelemetry.
+### Phase 1: Core attachment management
 
-## Phase 2: Scanning and Event Processing
+-   Minimal API.
+-   Cosmos DB metadata repository.
+-   Tenant/subject resource model.
+-   Azure Blob provider.
+-   Upload-session creation and renewal.
+-   SAS generation.
+-   Direct upload and upload completion.
+-   JSON read-only download URL.
+-   Optional API streaming proof of concept.
+-   Basic deletion.
+-   OpenTelemetry.
 
-Implement:
+### Phase 2: Scanning and events
 
-- Quarantine and clean storage.
-- Malware scanner abstraction.
-- Azure Functions scan processor.
-- Azure Service Bus commands and events.
-- Transactional outbox.
-- Idempotent message handling.
-- DLQ monitoring.
+-   Quarantine and clean storage.
+-   Scanner abstraction.
+-   Azure Functions scan processor.
+-   Service Bus commands and events.
+-   Transactional outbox.
+-   Idempotent handlers.
+-   DLQ monitoring and replay.
 
-## Phase 3: Storage Lifecycle
+### Phase 3: Storage lifecycle
 
-Implement:
+-   Cool-tier migration.
+-   Archive operations.
+-   Restore and status tracking.
+-   Upload expiration.
+-   Automated cleanup and reconciliation.
+-   Retention and tombstone policies.
 
-- Cool-tier migration.
-- Archive operations.
-- Restoration.
-- Upload expiration.
-- Automated cleanup.
-- Storage reconciliation.
+### Phase 4: Production hardening
 
-## Phase 4: Production Hardening
+-   Load and concurrency testing.
+-   Tenant quotas and rate limits.
+-   Disaster recovery.
+-   Audit and compliance controls.
+-   Monitoring dashboards and alerting.
+-   Security testing, including signed URL leakage and stale-session
+    behavior.
 
-Implement:
+### Phase 5: Additional cloud provider
 
-- Load testing.
-- Tenant quotas and rate limits.
-- Advanced concurrency controls.
-- Disaster recovery.
-- Retention and audit controls.
-- Monitoring dashboards.
-- Operational alerting.
+-   AWS S3 provider.
+-   Presigned upload and GET download URLs.
+-   S3 storage-class mapping and restore.
+-   Multipart upload handling.
+-   Cross-provider monitoring and operational testing.
 
-## Phase 5: Additional Cloud Providers
+------------------------------------------------------------------------
 
-Introduce:
+## 23. Outstanding Design Decisions
 
-- AWS S3 provider.
-- Presigned upload and download URLs.
-- S3 lifecycle policies.
-- AWS storage-class mapping.
-- Cross-provider operational monitoring.
+  -----------------------------------------------------------------------
+  Topic                               Proposed direction
+  ----------------------------------- -----------------------------------
+  Initial maximum file size           Configurable; set after scanner and
+                                      storage benchmarks
 
----
+  Supported formats                   Platform/tenant configurable
+                                      allowlist
 
-# 24. Outstanding Design Decisions
+  Upload URL expiry                   10--15 minutes initially
 
-The following decisions should be finalized during detailed design and implementation.
+  Download URL expiry                 2--5 minutes initially
 
-| Topic | Proposed direction |
-|---|---|
-| Initial maximum file size | Configurable; establish a limit based on scanner capability |
-| Supported formats | Tenant/platform configurable allowlist |
-| Default upload URL expiry | 10–15 minutes |
-| Default download URL expiry | 2–5 minutes |
-| Default upload completion window | Configurable per upload policy |
-| Scan failure | Keep file unavailable; retry or quarantine |
-| Malware detection | Keep file quarantined and mark rejected |
-| Unfinished upload | Expire and clean up |
-| Archive retention | Configurable policy |
-| Deleted metadata | Retain tombstone for defined audit period |
-| Attachment sharing | Multiple microservices reference the same attachment ID |
-| Storage provider selection | Tenant-level or platform-level storage policy |
-| Download audit | Record authorization issuance separately from actual storage reads |
-| Cross-cloud migration | Separate migration workflow, not automatic during normal access |
+  Attachment upload window            Separate configurable policy from
+                                      signed URL expiry
 
----
+  Upload renewal                      PUT current upload-session resource
 
-# 25. Final Architecture Recommendation
+  Renewal behavior                    Inspect object before issuing a new
+                                      session
 
-The Centralized Attachment Service should be implemented as a platform-level microservice with a thin HTTP control plane and an event-driven background-processing layer.
+  New upload session object key       Always unique
 
-Its most important design characteristic is that **attachment metadata and actual file content must have separate responsibilities**.
+  Incomplete multipart upload         Resume if supported; otherwise
+                                      abort and restart
 
-Cosmos DB manages metadata and lifecycle state. Object storage manages file content. Azure Service Bus distributes commands and events. Azure Functions perform asynchronous operations. The storage abstraction keeps the domain independent of Azure Blob Storage or AWS S3.
+  Scan failure                        Keep unavailable; retry or
+                                      quarantine
 
-This architecture provides a common attachment capability for all consuming microservices, avoids unnecessary file duplication, centralizes scanning and lifecycle policies, and creates a foundation for future cloud-provider expansion.
+  Malware detection                   Reject and retain/delete according
+                                      to policy
 
-The initial implementation should prioritize Azure Blob Storage, Cosmos DB, Service Bus and ordinary Azure Functions. Durable Functions and multi-cloud deployment can be introduced when actual business requirements justify their additional complexity.
+  Incomplete upload                   Expire session and clean abandoned
+                                      object
+
+  Archive retention                   Configurable
+
+  Deleted metadata                    Tombstone for defined audit period
+
+  Attachment sharing                  Multiple authorized services
+                                      reference the same attachment ID
+
+  Storage provider selection          Tenant-level or platform-level
+                                      policy
+
+  Download audit                      URL issuance distinct from actual
+                                      object read
+
+  Content replacement                 New attachment or explicit
+                                      versioned revision
+
+  Cross-cloud migration               Separate controlled workflow
+  -----------------------------------------------------------------------
+
+------------------------------------------------------------------------
+
+## 24. Final Architecture Recommendation
+
+Implement the Centralized Attachment Service as a platform-level
+microservice with a stateless HTTP control plane and event-driven
+background processing.
+
+Cosmos DB owns attachment metadata, upload-session state and outbox
+records. Object storage owns file content. Azure Service Bus distributes
+commands and lifecycle events. Azure Functions perform scanning and
+storage operations. A provider abstraction keeps the domain independent
+of Azure Blob Storage and AWS S3.
+
+The default upload path is direct-to-storage. The default download
+endpoint returns a JSON response containing a short-lived, GET-only
+signed URL; it does not return the file bytes. API-side streaming is
+supported as an optional integration mode.
+
+When an upload URL expires, the consumer uses `PUT` on the
+upload-session resource. The service first checks whether the previous
+upload actually succeeded. If a matching object exists, it finalizes the
+upload and starts scanning. If no complete object exists, it supersedes
+the old session and issues a new URL with a new object key. This avoids
+duplicate uploads and protects against stale signed URLs.
+
+For the initial release, use Azure Blob Storage, Cosmos DB, Service Bus
+and ordinary Azure Functions. Do not introduce Durable Functions or
+multi-cloud deployment until actual requirements justify their
+operational complexity.
