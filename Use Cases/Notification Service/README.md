@@ -27,19 +27,20 @@ record for those notification records.
 The service owns notification records and delivery state. A notification
 is persisted before it is made available to consumers. The default
 consumption model is **pull**: an authorized consumer retrieves
-notifications by tenant and, where applicable, recipient, notification
-ID or business correlation. Pull is the baseline because notifications
+notifications by tenant, notification ID, type or business correlation.
+Pull is the baseline because notifications
 are durable records and consumers can retrieve them when they are ready.
 
 **Push** is an optional delivery mode based on an explicitly registered
 subscription and a validated HTTPS callback endpoint. A notification
-can be delivered to one or more matching subscriptions. Fan-out must be
-asynchronous: the request that creates a notification must not iterate
-over a potentially million or more subscribers or make callback
-requests synchronously. An orchestrated, partitioned fan-out pipeline
-discovers matching subscriptions and creates durable delivery work.
-Independent workers send callbacks with bounded concurrency, apply
-backpressure and persist every delivery outcome.
+is addressed to a tenant and subject and matches that subject's
+subscription for the notification type. Callback delivery is
+asynchronous: the create request persists the notification and durable
+delivery intent without waiting for the callback. Independent workers
+send callbacks with bounded concurrency, apply backpressure and persist
+every delivery outcome. The service can support a very large total
+subscription population without scanning all subscriptions for each
+targeted notification.
 
 In this document, **push means HTTP callback delivery to a registered
 subscriber endpoint**. It does not mean email, SMS or mobile push through
@@ -51,7 +52,7 @@ event; these are separate responsibilities and delivery paths.
 
 Typical caller responsibilities are:
 
-1. Decide which recipients and channels apply to the business event.
+1. Decide which audience and channels apply to the business event.
 2. Call this service to persist the in-app notification and, when
    desired, request delivery to matching registered subscriber
    endpoints.
@@ -98,12 +99,13 @@ because it is merely present or syntactically plausible.
 3. **Tenant isolation:** Every notification and subscription is scoped
    to a tenant; tenant identity comes from trusted identity context or
    is validated against it.
-4. **Asynchronous fan-out:** Creation APIs enqueue work; background
-   workers perform subscription matching and callback delivery.
+4. **Asynchronous delivery:** Creation APIs enqueue targeted work;
+   background workers resolve the subject/type subscription and send
+   callbacks.
 5. **At-least-once delivery:** Duplicates are possible. Stable IDs,
    idempotent handlers and consumer deduplication are required.
-6. **Bounded work:** Bound fan-out pages, per-tenant throughput,
-   callback concurrency, payload size and retry count.
+6. **Bounded work:** Bound per-tenant throughput, callback concurrency,
+   payload size and retry count.
 7. **Validate callback destinations:** Verify ownership and protect
    against server-side request forgery (SSRF) before enabling a
    subscription.
@@ -150,7 +152,7 @@ because it is merely present or syntactically plausible.
 The Notification Service does not implement an identity provider. It
 must validate gateway-provided identity context according to the
 platform trust model and must not trust a caller-supplied tenant,
-recipient or service identity without authorization checks.
+origin or service identity without authorization checks.
 
 ------------------------------------------------------------------------
 
@@ -166,43 +168,68 @@ client identity and policy.
 ### 3.2 Notification
 
 A notification is a durable, immutable business message with a stable
-`notificationId`, tenant, type, creation time, payload and optional
-recipient or correlation identifiers. Delivery state is tracked
-separately because one notification may be retrieved by pull consumers
-and delivered to many push subscriptions.
+envelope containing `notificationId`, `tenantId`, `origin`, `source`,
+`subjectId`, `type`, `subject`, event and service timestamps, schema
+version and a type-specific `payload`. The envelope fields are stable
+across notification types; the payload shape is not. Each `type` can define its own versioned
+payload schema, and the service may validate against that schema when
+configured. There is no single fixed business payload shape.
+
+`source` identifies the authenticated producing service and is derived
+from trusted identity context. `origin` identifies the originating
+application or business system and is validated against producer policy.
+`subject` is a concise user-facing title/summary. Delivery state is
+tracked separately because one notification may be retrieved by pull
+consumers and delivered to many subscriptions.
+
+The common envelope is intentionally small and stable:
+
+| Property | Requirement | Meaning |
+|---|---|---|
+| `notificationId` | Service-generated | Stable notification identifier |
+| `tenantId` | Route-derived | Authorized tenant boundary |
+| `subjectId` | Route-derived | User/application subject that owns this notification |
+| `origin` | Required | Originating application/business system |
+| `source` | Required, service-derived | Authenticated producing service |
+| `type` | Required | Versioned notification type, such as `invoice.approved` |
+| `subject` | Required | Concise display title/summary |
+| `schemaVersion` | Required | Version of this type's `payload` schema |
+| `eventTimestamp` | Required | UTC time the business event occurred |
+| `createdAt` | Service-generated | UTC time the Notification Service persisted it |
+| `payload` | Required | Type-specific JSON object; shape varies by type/version |
+| `correlationId` | Optional | Producer/business correlation identifier |
+| `expiresAt` | Optional | UTC expiry time under retention policy |
+
+Keep new business-specific fields inside `payload`, rather than adding
+ad hoc top-level properties. Add or change common envelope properties
+only through a reviewed, backward-compatible contract change.
 
 Do not place large files, credentials, access tokens or data that the
 consumer is not authorized to see in a notification payload. Prefer a
 minimal event and a reference to an authorized business API.
 
-### 3.3 Recipient and audience
+### 3.3 Notification audience
 
-A recipient identifies an intended user, group or application-defined
-principal. Its format and authorization semantics are established by
-the identity/business platform. A tenant-wide event audience must be
-explicitly authorized; it must not be inferred from a missing recipient.
-
-### 3.8 Channel responsibility boundary
-
-The Notification Service stores and exposes in-app/application
-notifications through pull APIs and, optionally, delivers them to
-registered HTTPS subscriber endpoints. It does not send email or SMS,
-manage email addresses or phone numbers for delivery, or integrate with
-email/SMS provider APIs. The caller decides which channels are needed
-and sends email/SMS itself. A caller may independently create a
-notification record here so the recipient can also see it in the
-application.
+The notification is scoped to the `subjectId` in its route. Push
+delivery selects the active subscription matching the
+`tenantId` + `subjectId` + `type` tuple. The callback endpoint is the
+delivery target; no separate `recipient` field is needed in the request
+payload. This avoids broadcasting a user-specific notification to every
+subscriber of the same type. Pull access is authorized against both the
+tenant and subject in the route.
 
 ### 3.4 Subscription
 
-A subscription is a tenant-authorized registration for notification
-types, optional filters and a callback endpoint. It includes a stable
-`subscriptionId`, verification state, lifecycle state, version,
-creation/update timestamps and delivery policy reference.
+A subscription is a tenant- and subject-scoped registration for one
+notification `type`, one callback endpoint and its callback
+authentication credential. The authenticated subject is taken from
+trusted identity context and must match the `subjectId` in the route.
+Each subscription has a stable `subscriptionId`, verification state,
+lifecycle state, version and audit timestamps.
 
-A subscription is not proof of authorization to receive every
-notification in a tenant. The service evaluates tenant, notification
-type, filter and policy constraints before creating delivery work.
+Enforce one active subscription per `tenantId` + `subjectId` + `type`.
+Adding a second callback for the same tuple requires an explicit
+multi-endpoint feature rather than silently duplicating delivery.
 
 ### 3.5 Delivery
 
@@ -228,6 +255,16 @@ confidential client authentication. The introspection response's
 `active` value and trusted claims determine whether and how the request
 is authorized. Never decode an opaque token as if it were a JWT.
 
+### 3.8 Channel responsibility boundary
+
+The Notification Service stores and exposes in-app/application
+notifications through pull APIs and, optionally, delivers them to
+registered HTTPS subscriber endpoints. It does not send email or SMS,
+manage email addresses or phone numbers for delivery, or integrate with
+email/SMS provider APIs. The caller decides which channels are needed
+and sends email/SMS itself. A caller may independently create a notification record here so an
+authorized application consumer can retrieve it.
+
 ------------------------------------------------------------------------
 
 ## 4. High-Level Architecture
@@ -248,7 +285,7 @@ The service has two logical planes:
 | Metadata repository | Azure Cosmos DB for NoSQL | Notifications, subscriptions, idempotency, delivery records and outbox |
 | Messaging | Azure Service Bus | Durable commands and fan-out/delivery work |
 | Outbox publisher | Cosmos DB Change Feed / Azure Functions | Publish committed work to Service Bus |
-| Fan-out orchestrator | Azure Functions and queue-driven coordinators | Enumerate matching subscribers in bounded pages and schedule delivery work |
+| Subscription resolver | Azure Functions and queue-driven workers | Resolve the subject/type subscription and schedule delivery work |
 | Push dispatcher | Azure Functions | Send callbacks, classify responses and persist outcomes |
 | Retry scheduler | Service Bus scheduled messages / timer worker | Schedule bounded retries and terminalize exhausted deliveries |
 | Identity provider | Existing platform component | Issue opaque tokens and expose RFC 7662 introspection |
@@ -271,8 +308,8 @@ Notification API ── transaction ──► Cosmos DB
                                       Service Bus command
                                             │
                                             ▼
-                                   Fan-out orchestrator
-                                  (paged, resumable work)
+                                   Subscription resolver
+                                  (targeted, resumable work)
                                             │
                           ┌─────────────────┴─────────────────┐
                           ▼                                   ▼
@@ -294,31 +331,23 @@ is queryable as soon as its creation transaction commits.
 Email/SMS delivery is outside this processing flow and is not triggered
 or managed by the Notification Service.
 
-### 4.3 Fan-out orchestration at large subscriber counts
+### 4.3 Targeted subscription resolution
 
-The API must never synchronously query all subscribers or issue one
-callback per subscriber. For a notification matching a very large
-audience, such as one million or more subscriptions:
+Every notification create request is scoped to one `{tenantId,
+subjectId}` and one `type`. Resolve the subscription using the
+`tenantId` + `subjectId` + `type` key; do not enumerate all tenant
+subscriptions. Persist the notification first, then enqueue one
+deterministic delivery when a verified active subscription exists.
 
-1. Persist the notification and a fan-out job/outbox record.
-2. Resolve a stable snapshot boundary (for example subscription change
-   sequence/version) so concurrent subscription updates have defined
-   semantics.
-3. Enumerate the relevant tenant/type subscription index in bounded,
-   continuation-token pages.
-4. Create deterministic delivery work IDs and enqueue work in batches.
-5. Store fan-out progress/cursor and resume safely after worker restart.
-6. Apply per-tenant and global rate limits, queue-age targets and
-   backpressure.
-7. Dispatch callbacks with bounded concurrency; isolate slow or failing
-   endpoints using per-endpoint limits and circuit-breaker behavior.
-
-Do not create a single unbounded in-memory list, one giant database
-transaction, or an orchestrator execution containing millions of
-individual activities. Use durable, restartable chunks and shard work
-across queue partitions. A large fan-out may take time; report accepted
-processing status and expose progress metrics rather than holding the
-producer request open.
+If no active subscription matches, keep the notification available to
+the authorized pull API and record `NoMatchingSubscription` as its
+callback-delivery outcome. Subscription lookup and callback delivery
+remain asynchronous/replayable where needed, but normal targeted
+delivery is a bounded operation. The system must still partition and
+load-test for a large total subscription population and high rates of
+per-subject notifications. Tenant-wide broadcasts are not part of this
+API; add a separate explicitly authorized bulk-delivery contract if
+required later.
 
 ------------------------------------------------------------------------
 
@@ -344,6 +373,7 @@ availability.
 | `Paused` | Temporarily excluded from new fan-out |
 | `Disabled` | Explicitly disabled; no new deliveries |
 | `VerificationExpired` | Verification challenge expired before completion |
+| `CredentialInvalid` | Callback rejected the stored bearer token; rotate and reverify it |
 
 Only an `Active` subscription can receive new push deliveries.
 
@@ -380,9 +410,11 @@ Only an `Active` subscription can receive new push deliveries.
 
 ### FR-01: Create notification
 
-Validate tenant, recipient/audience, notification type, payload schema,
-retention and caller authorization. Create a stable ID and persist the
-notification and outbox/fan-out intent atomically. Return `202 Accepted`
+Validate the stable envelope, tenant, notification type, retention,
+caller authorization and payload size. When a type-specific schema is
+configured, validate the payload against it. Create a stable ID and
+persist the notification and outbox/fan-out intent atomically. Return
+`202 Accepted`
 for asynchronous processing or `201 Created` when the resource is
 immediately available; choose one API contract and apply it consistently.
 This operation creates the in-app/application notification record; it
@@ -392,23 +424,25 @@ and provider calls.
 ### FR-02: Pull notifications
 
 Allow authorized consumers to retrieve notifications by notification
-ID, tenant and optional recipient/type/time filters. Use bounded
-pagination with opaque continuation tokens. Enforce tenant and recipient
-authorization on every page and point read.
+ID or tenant/subject path, with optional type/time/correlation filters.
+Use bounded pagination with opaque continuation tokens. Enforce tenant,
+subject and caller authorization on every page and point read.
 
-### FR-03: Acknowledge notifications
+### FR-03: Pull read-state tracking (optional)
 
-Support an idempotent acknowledgement/read-state operation if the
-product requires per-recipient read tracking. Acknowledgement must be
-scoped to the authenticated recipient or authorized client; it must not
-mutate a shared notification's state for all recipients.
+Per-user read/acknowledgement state is not part of the base
+subscription-based notification model. If a product requires it, add it
+as a separate, optional feature keyed by the authenticated consumer and
+notification ID; do not add a recipient field to the shared notification
+envelope or mutate the shared notification for one consumer.
 
 ### FR-04: Create and manage subscriptions
 
-Allow authorized clients to create, inspect, pause, resume, update and
-delete subscriptions. Require HTTPS callback URLs, allowed notification
-types and explicit tenant authorization. Changes must be versioned and
-audited.
+Allow an authenticated subject to create one subscription per event
+type, inspect, pause, resume, update and delete it. Derive the
+`subjectId` from trusted identity context and require it to match the
+route. Require an HTTPS callback URL and an opaque bearer credential for
+the callback endpoint. Changes must be versioned and audited.
 
 ### FR-05: Verify callback endpoint
 
@@ -420,9 +454,10 @@ while verification is pending.
 
 ### FR-06: Push notification
 
-Match active subscriptions and asynchronously create one durable
-delivery per matching subscription. Provide stable IDs and an event
-envelope. Never wait for callbacks in the notification creation API.
+Match the active subscription by tenant, subject and event type; create
+one durable delivery and send the callback with the subscription's
+opaque bearer credential. Provide stable IDs and the versioned event
+envelope. Never wait for the callback in the notification creation API.
 
 ### FR-07: Push success and retry
 
@@ -435,6 +470,9 @@ For timeouts, connection failures, HTTP `408`, `429` or retryable `5xx`,
 retry with bounded exponential backoff and jitter. Permanent client
 errors are dead-lettered or disabled according to policy, without
 repeated pointless retries. Persist every attempt and response category.
+On `401` or `403`, do not retry an invalid bearer credential: set the
+subscription to `CredentialInvalid` and require credential rotation and
+endpoint reverification.
 
 ### FR-08: Dead-letter and replay
 
@@ -533,8 +571,9 @@ Base URL:
 https://notification.example.com/v1
 ```
 
-Use JSON, UTC ISO-8601 timestamps, standard HTTP status codes and RFC
-9457 Problem Details. Use `Idempotency-Key` for create and
+Use JSON with camelCase property names, UTC ISO-8601 timestamps,
+standard HTTP status codes and RFC 9457 Problem Details. Use
+`Idempotency-Key` for create and
 state-changing operations. Use `ETag`/`If-Match` for concurrent
 subscription updates where appropriate. Continuation tokens are opaque,
 signed or server-side references; clients must not construct them.
@@ -542,18 +581,19 @@ signed or server-side references; clients must not construct them.
 Example resource pattern:
 
 ```text
-/v1/{tenantId}/notifications
-/v1/{tenantId}/subscriptions
+/v1/{tenantId}/subjects/{subjectId}/notifications
+/v1/{tenantId}/subjects/{subjectId}/subscriptions
 ```
 
-Derive tenant and actor identity from trusted authentication context
-where possible. If tenant ID is present in the path, authorize it against
-the authenticated identity on every request.
+`tenantId` and `subjectId` are path-scoped; the API verifies both against
+trusted identity/policy context. A producer may create notifications for
+another subject only when its M2M identity is explicitly authorized to
+act on that subject.
 
 ### 8.2 Create notification
 
 ```http
-POST /v1/{tenantId}/notifications
+POST /v1/{tenantId}/subjects/{subjectId}/notifications
 Idempotency-Key: <unique-request-key>
 ```
 
@@ -561,26 +601,29 @@ Request:
 
 ```json
 {
+  "origin": "billing-portal",
+  "source": "invoice-service",
   "type": "invoice.approved",
-  "recipient": {
-    "type": "user",
-    "id": "USER-10001"
-  },
   "subject": "Invoice approved",
-  "body": "Your invoice has been approved.",
-  "data": {
+  "schemaVersion": 1,
+  "correlationId": "CORRELATION-10001",
+  "eventTimestamp": "2026-11-28T11:00:00Z",
+  "payload": {
     "invoiceId": "INV-10001"
   },
-  "expiresAt": "2026-12-01T00:00:00Z",
-  "subscriptionDelivery": {
-    "enabled": true
-  }
+  "expiresAt": "2026-12-01T00:00:00Z"
 }
 ```
 
-The caller identity, source service and tenant authorization must come
-from trusted identity context. Validate payload size/schema and ensure
-the producer is authorized for the supplied recipient and type.
+The tenant and subject come from the route, not the body. The service
+derives the authoritative `source` from trusted M2M identity; if the
+request includes `source`, it must match that identity. Validate
+`origin` against producer policy, and validate payload size and the
+type-specific schema when configured. `eventTimestamp` is the producer's
+business-event time; `createdAt` is set by the service when persisted.
+The service matches a subscription by tenant, subject and type. If none
+exists, it still persists the notification for pull retrieval and
+reports that no callback subscription matched.
 
 Response: `202 Accepted`
 
@@ -588,24 +631,36 @@ Response: `202 Accepted`
 {
   "notificationId": "NOTIFICATION-10001",
   "tenantId": "TENANT-0001",
+  "subjectId": "USER-10001",
+  "origin": "billing-portal",
+  "source": "invoice-service",
   "type": "invoice.approved",
+  "subject": "Invoice approved",
+  "schemaVersion": 1,
+  "correlationId": "CORRELATION-10001",
+  "eventTimestamp": "2026-11-28T11:00:00Z",
+  "payload": {
+    "invoiceId": "INV-10001"
+  },
   "status": "Available",
   "createdAt": "2026-11-28T11:00:00Z",
+  "expiresAt": "2026-12-01T00:00:00Z",
   "subscriptionDeliveryStatus": "Queued"
 }
 ```
 
 `subscriptionDeliveryStatus` describes asynchronous callback delivery
-to matching registered endpoints; it does not delay or block pull
-availability. It says nothing about email or SMS delivery, which is
-owned by the caller. Repeating the request with the same
+to the matching subject/type subscription; it does not delay or block
+pull availability. It says nothing about email or SMS delivery, which
+is owned by the caller. Use `Queued` when a matching active subscription
+exists and `NoMatchingSubscription` otherwise. Repeating the request with the same
 idempotency key and payload returns the original result. Reusing the key
 with a different payload returns `409 Conflict`.
 
 ### 8.3 Get notification by ID
 
 ```http
-GET /v1/{tenantId}/notifications/{notificationId}
+GET /v1/{tenantId}/subjects/{subjectId}/notifications/{notificationId}
 ```
 
 Response: `200 OK`
@@ -614,16 +669,18 @@ Response: `200 OK`
 {
   "notificationId": "NOTIFICATION-10001",
   "tenantId": "TENANT-0001",
+  "subjectId": "USER-10001",
+  "origin": "billing-portal",
+  "source": "invoice-service",
   "type": "invoice.approved",
-  "recipient": {
-    "type": "user",
-    "id": "USER-10001"
-  },
   "subject": "Invoice approved",
-  "body": "Your invoice has been approved.",
-  "data": {
+  "schemaVersion": 1,
+  "correlationId": "CORRELATION-10001",
+  "eventTimestamp": "2026-11-28T11:00:00Z",
+  "payload": {
     "invoiceId": "INV-10001"
   },
+  "status": "Available",
   "createdAt": "2026-11-28T11:00:00Z",
   "expiresAt": "2026-12-01T00:00:00Z"
 }
@@ -635,7 +692,7 @@ platform anti-enumeration policy. Do not reveal cross-tenant existence.
 ### 8.4 List/pull notifications
 
 ```http
-GET /v1/{tenantId}/notifications?recipientId=USER-10001&status=unread&limit=50
+GET /v1/{tenantId}/subjects/{subjectId}/notifications?type=invoice.approved&after=2026-11-28T00:00:00Z&limit=50
 ```
 
 Response: `200 OK`
@@ -645,10 +702,20 @@ Response: `200 OK`
   "items": [
     {
       "notificationId": "NOTIFICATION-10001",
+      "tenantId": "TENANT-0001",
+      "subjectId": "USER-10001",
+      "origin": "billing-portal",
+      "source": "invoice-service",
       "type": "invoice.approved",
       "subject": "Invoice approved",
+      "schemaVersion": 1,
+      "correlationId": "CORRELATION-10001",
+      "eventTimestamp": "2026-11-28T11:00:00Z",
+      "payload": {
+        "invoiceId": "INV-10001"
+      },
       "createdAt": "2026-11-28T11:00:00Z",
-      "readAt": null
+      "expiresAt": "2026-12-01T00:00:00Z"
     }
   ],
   "nextPageToken": "opaque-continuation-token"
@@ -661,31 +728,17 @@ patterns. Do not promise arbitrary cross-tenant search. A consumer that
 needs reliable polling should use a cursor and overlap/deduplicate by
 notification ID to tolerate concurrent writes.
 
-### 8.5 Acknowledge notification
+### 8.5 Optional read-state extension
 
-```http
-PUT /v1/{tenantId}/notifications/{notificationId}/acknowledgement
-Idempotency-Key: <unique-request-key>
-```
-
-Response: `200 OK`
-
-```json
-{
-  "notificationId": "NOTIFICATION-10001",
-  "recipientId": "USER-10001",
-  "readAt": "2026-11-28T11:05:00Z"
-}
-```
-
-Read/acknowledgement state is per recipient. If per-recipient state is
-not required, omit this endpoint and keep notification records
-immutable.
+The base API does not expose a read-acknowledgement endpoint. If
+per-consumer read state is later required, define a separate resource
+keyed by authenticated subject ID and notification ID; it must not be
+stored as a global notification status.
 
 ### 8.6 Create subscription
 
 ```http
-POST /v1/{tenantId}/subscriptions
+POST /v1/{tenantId}/subjects/{subjectId}/subscriptions
 Idempotency-Key: <unique-request-key>
 ```
 
@@ -694,14 +747,8 @@ Request:
 ```json
 {
   "callbackUrl": "https://consumer.example.com/hooks/notifications",
-  "notificationTypes": [
-    "invoice.approved",
-    "invoice.rejected"
-  ],
-  "filters": {
-    "businessUnit": "north"
-  },
-  "deliveryPolicy": "standard"
+  "type": "invoice.approved",
+  "opaqueToken": "<opaque-bearer-token>"
 }
 ```
 
@@ -710,6 +757,9 @@ Response: `202 Accepted`
 ```json
 {
   "subscriptionId": "SUBSCRIPTION-10001",
+  "tenantId": "TENANT-0001",
+  "subjectId": "USER-10001",
+  "type": "invoice.approved",
   "status": "PendingVerification",
   "verification": {
     "expiresAt": "2026-11-28T11:10:00Z"
@@ -717,9 +767,11 @@ Response: `202 Accepted`
 }
 ```
 
-The challenge is delivered to the callback URL by the service; do not
-return reusable secrets in the create response. Do not activate the
-subscription until verification succeeds.
+The service derives the subject identity from trusted authentication
+context and requires it to match `{subjectId}`. The callback credential
+is a bearer secret: accept it only over TLS, never return it in responses,
+and never log it. Do not activate the subscription until the endpoint
+and credential verification succeeds.
 
 ### 8.7 Verify subscription endpoint
 
@@ -728,6 +780,7 @@ The service sends a challenge request to the callback URL:
 ```http
 POST <callbackUrl>
 Content-Type: application/json
+Authorization: Bearer <subscription-opaque-token>
 X-Notification-Verification: <one-time-challenge>
 ```
 
@@ -757,23 +810,25 @@ weakening protections globally.
 ### 8.8 Get, update, pause or delete subscription
 
 ```http
-GET    /v1/{tenantId}/subscriptions/{subscriptionId}
-PATCH  /v1/{tenantId}/subscriptions/{subscriptionId}
-POST   /v1/{tenantId}/subscriptions/{subscriptionId}/pause
-POST   /v1/{tenantId}/subscriptions/{subscriptionId}/resume
-DELETE /v1/{tenantId}/subscriptions/{subscriptionId}
+GET    /v1/{tenantId}/subjects/{subjectId}/subscriptions/{subscriptionId}
+PATCH  /v1/{tenantId}/subjects/{subjectId}/subscriptions/{subscriptionId}
+POST   /v1/{tenantId}/subjects/{subjectId}/subscriptions/{subscriptionId}/pause
+POST   /v1/{tenantId}/subjects/{subjectId}/subscriptions/{subscriptionId}/resume
+DELETE /v1/{tenantId}/subjects/{subjectId}/subscriptions/{subscriptionId}
 ```
 
-Updates to the callback URL or subscribed types require revalidation
+Updates to the callback URL or subscribed type require revalidation
 where they change the delivery destination or ownership scope. A
 subscription update must use conditional versioning to avoid lost
 updates. Define whether already-queued deliveries are completed or
 cancelled when a subscription is paused, changed or deleted.
+Rotate the callback opaque token through an authorized update operation;
+never expose the existing token in a read response.
 
 ### 8.9 Get delivery status
 
 ```http
-GET /v1/{tenantId}/deliveries/{deliveryId}
+GET /v1/{tenantId}/subjects/{subjectId}/deliveries/{deliveryId}
 ```
 
 Response: `200 OK`
@@ -800,7 +855,7 @@ Dead-letter replay should be an authorized operational command, not a
 public subscriber endpoint:
 
 ```http
-POST /internal/v1/{tenantId}/deliveries/{deliveryId}/replay
+POST /internal/v1/{tenantId}/subjects/{subjectId}/deliveries/{deliveryId}/replay
 Idempotency-Key: <unique-request-key>
 ```
 
@@ -841,8 +896,25 @@ Example response:
 The precise response claims are issuer-specific. Validate `active`,
 issuer, audience/resource, expiry and required scopes/claims against
 trusted configuration. Protect the introspection endpoint with TLS and
-confidential client authentication. Do not forward the user's opaque
-token to subscribers or write it to logs.
+confidential client authentication.
+
+There are two distinct credentials:
+
+- The caller's API access token authenticates requests to the
+  Notification Service. It is validated by the gateway or trusted
+  issuer, and is never forwarded to a callback.
+- `opaqueToken` on a subscription is a bearer credential for that
+  subscription's callback endpoint. The Notification Service sends it
+  only as `Authorization: Bearer ...` to the verified callback URL.
+  The callback resource server validates it with its trusted issuer's
+  RFC 7662 introspection endpoint and enforces the expected audience and
+  scope. Do not decode it or call an arbitrary introspection URL supplied
+  with the subscription.
+
+Treat callback `401`/`403` as an invalid or expired subscription
+credential: stop retries, mark the subscription `CredentialInvalid`,
+and require an authorized token rotation/reverification. Never log or
+return either credential.
 
 ------------------------------------------------------------------------
 
@@ -865,7 +937,7 @@ Use RFC 9457 Problem Details.
 |---|---|
 | `400` | Invalid request or unsupported filter |
 | `401` | Missing, invalid, expired or inactive token |
-| `403` | Tenant, recipient, scope or policy authorization failure |
+| `403` | Tenant, scope or policy authorization failure |
 | `404` | Resource not found or not visible to caller |
 | `409` | Idempotency conflict, unverified subscription or invalid state |
 | `410` | Notification or verification challenge expired |
@@ -892,12 +964,13 @@ callback credentials or unnecessary copies of sensitive business data.
 
 ### 10.2 Partitioning and indexing
 
-Partition by tenant to preserve tenant-scoped access, while avoiding a
-single hot tenant partition at high volume. Candidate logical partition
-strategies include tenant plus recipient for pull workloads and tenant
-plus shard for high-volume event/delivery workloads. Select the key
-after measuring read/write distribution, transactional batch
-requirements and Cosmos partition limits.
+Partition and index notification/subscription lookups by tenant and
+subject. Include notification type in the subscription key/index so a
+targeted event resolves the subscription by
+`tenantId` + `subjectId` + `type`. Add a shard only where measurements
+show that a high-volume subject or tenant would create a hot partition.
+Select the final Cosmos key after measuring read/write distribution,
+transactional-batch requirements and partition limits.
 
 Subscription lookup by notification type must be supported by a
 deliberate index/lookup design. At high subscription counts, use
@@ -916,22 +989,21 @@ saga/reconciliation strategy and document the consistency boundary.
   "id": "NOTIFICATION-10001",
   "docType": "notification",
   "tenantId": "TENANT-0001",
+  "subjectId": "USER-10001",
   "notificationId": "NOTIFICATION-10001",
+  "origin": "billing-portal",
+  "source": "invoice-service",
   "type": "invoice.approved",
-  "recipient": {
-    "type": "user",
-    "id": "USER-10001"
-  },
   "subject": "Invoice approved",
-  "body": "Your invoice has been approved.",
-  "data": {
+  "schemaVersion": 1,
+  "correlationId": "CORRELATION-10001",
+  "eventTimestamp": "2026-11-28T11:00:00Z",
+  "payload": {
     "invoiceId": "INV-10001"
   },
-  "sourceService": "invoice-service",
   "status": "Available",
   "createdAt": "2026-11-28T11:00:00Z",
-  "expiresAt": "2026-12-01T00:00:00Z",
-  "schemaVersion": 1
+  "expiresAt": "2026-12-01T00:00:00Z"
 }
 ```
 
@@ -942,11 +1014,11 @@ saga/reconciliation strategy and document the consistency boundary.
   "id": "SUBSCRIPTION-10001",
   "docType": "subscription",
   "tenantId": "TENANT-0001",
+  "subjectId": "USER-10001",
   "subscriptionId": "SUBSCRIPTION-10001",
   "callbackUrl": "https://consumer.example.com/hooks/notifications",
-  "notificationTypes": [
-    "invoice.approved"
-  ],
+  "type": "invoice.approved",
+  "callbackCredentialRef": "CALLBACK-CREDENTIAL-10001",
   "status": "Active",
   "version": 3,
   "verifiedAt": "2026-11-28T10:50:00Z",
@@ -955,31 +1027,30 @@ saga/reconciliation strategy and document the consistency boundary.
 }
 ```
 
-If endpoint authentication secrets are supported, store them only as
-encrypted secrets in an approved secret store and reference them from
-the subscription. Never include them in normal subscription reads or
-logs.
+The opaque bearer token is not stored in this document. Store callback
+credentials separately using envelope encryption with a managed key,
+and keep only a credential reference here. Never include plaintext
+credentials in normal subscription reads, database change-feed payloads,
+logs or traces.
 
 ### 10.5 Fan-out job document
 
 ```json
 {
-  "id": "FANOUT-NOTIFICATION-10001",
-  "docType": "fanoutJob",
+  "id": "DELIVERY-RESOLVE-NOTIFICATION-10001",
+  "docType": "deliveryResolution",
   "tenantId": "TENANT-0001",
+  "subjectId": "USER-10001",
   "notificationId": "NOTIFICATION-10001",
+  "type": "invoice.approved",
   "status": "InProgress",
-  "subscriptionSnapshot": 42,
-  "continuationToken": "opaque-server-side-cursor",
-  "shard": 7,
-  "createdDeliveryCount": 25000,
   "createdAt": "2026-11-28T11:00:00Z",
-  "updatedAt": "2026-11-28T11:00:30Z"
+  "updatedAt": "2026-11-28T11:00:05Z"
 }
 ```
 
-Store cursor state securely and make each page restartable. A cursor
-must not encode untrusted executable queries.
+The resolver performs an exact subscription lookup and is idempotent.
+This job does not enumerate every subscriber in the tenant.
 
 ### 10.6 Delivery document
 
@@ -1053,8 +1124,7 @@ Use separate logical queues for fan-out and callback delivery:
 ```text
 Azure Service Bus
 ├── notification-commands
-│   ├── fanout-start
-│   └── fanout-page
+│   └── resolve-subscription
 ├── notification-deliveries
 │   ├── push-dispatch
 │   └── scheduled-retry
@@ -1081,53 +1151,63 @@ Bus as unrelated operations.
 Service Bus duplicate detection is helpful but does not replace
 consumer-side idempotency or database uniqueness.
 
-### 11.3 Fan-out work envelope
+### 11.3 Subscription-resolution work envelope
 
 ```json
 {
-  "messageId": "FANOUT-NOTIFICATION-10001",
-  "type": "FanoutNotification",
+  "messageId": "RESOLVE-NOTIFICATION-10001",
+  "type": "ResolveSubscription",
   "tenantId": "TENANT-0001",
+  "subjectId": "USER-10001",
   "notificationId": "NOTIFICATION-10001",
-  "subscriptionSnapshot": 42,
+  "notificationType": "invoice.approved",
   "traceparent": "00-abc123-def456-01"
 }
 ```
 
-Messages should carry identifiers and minimal routing data, not full
-sensitive payloads. Workers retrieve authoritative state from the
-database.
+Messages carry only routing identifiers, not notification payloads or
+callback credentials. Workers retrieve authoritative records from the
+database/credential store.
 
-### 11.4 Push request envelope
+### 11.4 Notification callback envelope
 
 ```http
 POST <validated-callback-url>
-Content-Type: application/cloudevents+json
+Content-Type: application/json
 X-Notification-Delivery-Id: DELIVERY-10001
+Authorization: Bearer <subscription-opaque-token>
 ```
 
 ```json
 {
-  "specversion": "1.0",
-  "id": "NOTIFICATION-10001",
-  "source": "urn:platform:notification-service",
-  "type": "com.example.invoice.approved.v1",
-  "subject": "TENANT-0001/USER-10001",
-  "time": "2026-11-28T11:00:00Z",
-  "datacontenttype": "application/json",
-  "data": {
-    "notificationId": "NOTIFICATION-10001",
-    "deliveryId": "DELIVERY-10001",
+  "notificationId": "NOTIFICATION-10001",
+  "tenantId": "TENANT-0001",
+  "subjectId": "USER-10001",
+  "origin": "billing-portal",
+  "source": "invoice-service",
+  "type": "invoice.approved",
+  "subject": "Invoice approved",
+  "schemaVersion": 1,
+  "correlationId": "CORRELATION-10001",
+  "eventTimestamp": "2026-11-28T11:00:00Z",
+  "createdAt": "2026-11-28T11:00:00Z",
+  "payload": {
     "invoiceId": "INV-10001"
+  },
+  "delivery": {
+    "deliveryId": "DELIVERY-10001",
+    "attempt": 1
   }
 }
 ```
 
+The callback carries the same versioned notification envelope as the
+pull API; `payload` is specific to the notification `type` and
+`schemaVersion`. Delivery-attempt metadata is separate under `delivery`.
 Include stable IDs for deduplication. Never include the API caller's
-access token, opaque or otherwise. If callback authentication is
-required, use a separately managed signing secret or mutually
-authenticated TLS according to platform standards; rotate secrets and
-provide a key identifier.
+access token. The `Authorization` header contains only the opaque
+credential registered for this subscription. Do not copy it into the
+JSON envelope, logs, traces or delivery records.
 
 ### 11.5 Delivery response contract
 
@@ -1408,7 +1488,7 @@ Platform.Notification.Delivery
 | `notification_token_introspection_duration` | Issuer validation latency |
 | `notification_token_introspection_failure_total` | Issuer errors |
 
-Do not use tenant, recipient, subscription or notification IDs as metric
+Do not use tenant, subscription or notification IDs as metric
 dimensions because of cardinality. Use appropriately protected
 structured logs and traces.
 
@@ -1535,8 +1615,7 @@ configured private destinations.
 
 | Topic | Proposed direction |
 |---|---|
-| Tenant/recipient identity format | Align with the platform identity and policy model |
-| Pull acknowledgement | Per-recipient read state only if consumers need it |
+| Pull read-state tracking | Out of scope initially; add separately by authenticated consumer if required |
 | Notification retention | Configurable by tenant/business policy and compliance |
 | Payload size/schema | Strict size cap and versioned type schemas |
 | Push response success | `200`/`201`; allow `202` only by explicit subscriber contract |
@@ -1545,7 +1624,7 @@ configured private destinations.
 | Verification completion protocol | Response challenge or authenticated confirmation endpoint |
 | Callback authentication | Signing secret or mTLS if required; never caller's API token |
 | Subscription change during fan-out | Snapshot/version semantics plus cancellation policy |
-| Delivery ordering | No global ordering; define per-recipient/type needs separately |
+| Delivery ordering | No global ordering; define per-subscription/type needs separately |
 | Large fan-out completion SLO | Set from expected volume and callback capacity tests |
 | Partition/index strategy | Validate with tenant skew and million-subscription test |
 | Token introspection owner | Prefer API Gateway; otherwise trusted issuer via RFC 7662 |
